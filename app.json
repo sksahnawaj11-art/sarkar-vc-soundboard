@@ -1,0 +1,49 @@
+{
+  "name": "sarkar-vc-soundboard",
+  "description": "Private multi-account Telegram VC soundboard bot with Auto-Follow.",
+  "repository": "https://github.com/sksahnawaj11-art/sarkar-vc-soundboard",
+  "keywords": ["telegram", "pyrogram", "kurigram", "pytgcalls", "voice-chat", "soundboard"],
+  "buildpacks": [
+    {
+      "url": "heroku-community/apt"
+    },
+    {
+      "url": "heroku/python"
+    }
+  ],
+  "formation": {
+    "worker": {
+      "quantity": 1
+    }
+  },
+  "env": {
+    "API_ID": {
+      "description": "Telegram API ID (my.telegram.org se)",
+      "required": true
+    },
+    "API_HASH": {
+      "description": "Telegram API Hash (my.telegram.org se)",
+      "required": true
+    },
+    "BOT_TOKEN": {
+      "description": "Bot token (@BotFather se)",
+      "required": true
+    },
+    "OWNER_ID": {
+      "description": "Sirf aapka Telegram numeric User ID (strict owner lock ke liye)",
+      "required": true
+    },
+    "MONGO_URL": {
+      "description": "MongoDB Atlas connection URI",
+      "required": true
+    },
+    "FERNET_KEY": {
+      "description": "Session encryption ke liye Fernet key (Termux mein generate karein)",
+      "required": true
+    },
+    "LOG_CHANNEL": {
+      "description": "Private log channel ID (-100...) jisme clips save hongi (bot ko admin banayein)",
+      "required": false
+    }
+  }
+}
