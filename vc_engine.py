@@ -23,23 +23,22 @@ SILENCE_FILE = os.path.join(CACHE_DIR, "silence.wav")
 
 def _fix_ld_library_path():
     extra = []
-    for base in ("/app/.apt", "/usr/lib/x86_64-linux-gnu/pulseaudio"):
+    skip = {"python", "python3", "perl", "gcc", "pkgconfig", "gconv", "dri", "locale"}
+    for base in ("/app/.apt/usr/lib", "/app/.apt/lib", "/usr/lib/x86_64-linux-gnu/pulseaudio", "/usr/lib/x86_64-linux-gnu/blas"):
         if not os.path.isdir(base):
             continue
-        if base.endswith("pulseaudio"):
-            extra.append(base)
-            continue
         for root, _dirs, files in os.walk(base):
-            if "pulseaudio" in root or any(fn.startswith("libpulsecommon") for fn in files):
+            parts_l = set(root.lower().split(os.sep))
+            if parts_l & skip:
+                continue
+            if any(fn.startswith("lib") and ".so" in fn for fn in files):
                 extra.append(root)
     if extra:
         cur = os.environ.get("LD_LIBRARY_PATH", "")
         parts = [p for p in cur.split(":") if p]
-        for p in extra:
-            if p not in parts:
-                parts.insert(0, p)
-        os.environ["LD_LIBRARY_PATH"] = ":".join(parts)
-        print(f"[LD_LIBRARY_PATH] added: {extra}")
+        merged = extra + [p for p in parts if p not in extra]
+        os.environ["LD_LIBRARY_PATH"] = ":".join(merged)
+        print(f"[LD_LIBRARY_PATH] added {len(extra)} dirs")
 
 
 _fix_ld_library_path()
