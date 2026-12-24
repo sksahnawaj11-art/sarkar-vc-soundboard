@@ -28,7 +28,7 @@ def btn(text, data=None, url=None, style=None):
 def main_kb(settings, is_owner=False):
     af = settings.get("auto_follow", True)
     rows = [
-        [btn("My Voices", "nav:voices", style="success"), btn("Add Voice", "nav:add_v", style="primary")],
+        [btn("Play Voice", "nav:voices", style="success"), btn("Add Voice", "nav:add_v", style="primary")],
         [btn("Follow Me", "vc:follow", style="success"), btn("Stop", "vc:stop", style="danger")],
         [
             btn(f"Auto-Follow: {'ON' if af else 'OFF'}", "vc:auto", style="success" if af else "danger"),
@@ -44,7 +44,7 @@ def main_kb(settings, is_owner=False):
 
 def quick_vc_kb():
     return InlineKeyboardMarkup([
-        [btn("My Voices", "nav:voices", style="success"), btn("Stop", "vc:stop", style="danger")],
+        [btn("Play Voice", "nav:voices", style="success"), btn("Stop", "vc:stop", style="danger")],
         [btn("Leave VC", "vc:leave", style="danger"), btn("Menu", "nav:main", style="primary")],
     ])
 
@@ -55,8 +55,16 @@ def cancel_kb(back_data="nav:main"):
 
 def voice_saved_kb(vid):
     return InlineKeyboardMarkup([
-        [btn("Play Now", f"v:play:{vid}", style="success"), btn("Delete", f"v:del:{vid}", style="danger")],
-        [btn("My Voices", "nav:voices", style="primary"), btn("Menu", "nav:main", style="primary")],
+        [btn("Play", f"v:play:{vid}", style="success"), btn("Stop", f"v:stop:{vid}", style="danger")],
+        [btn("Delete", f"v:del:{vid}", style="danger"), btn("Play Voice", "nav:voices", style="primary")],
+        [btn("Menu", "nav:main", style="primary")],
+    ])
+
+
+def voice_ctrl_kb(vid):
+    return InlineKeyboardMarkup([
+        [btn("Play", f"v:play:{vid}", style="success"), btn("Stop", f"v:stop:{vid}", style="danger")],
+        [btn("Delete", f"v:del:{vid}", style="danger"), btn("Back", "nav:voices", style="primary")],
     ])
 
 
@@ -72,7 +80,7 @@ def voices_kb(voices, page, per_page, delete_mode=False):
         if delete_mode:
             buf.append(btn(f"X {v['name'][:14]}", f"v:del:{v['_id']}", style="danger"))
         else:
-            buf.append(btn(v["name"][:16], f"v:play:{v['_id']}", style="success"))
+            buf.append(btn(v["name"][:16], f"v:open:{v['_id']}", style="success"))
         if len(buf) == 2:
             rows.append(buf)
             buf = []

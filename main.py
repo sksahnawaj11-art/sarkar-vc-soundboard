@@ -61,15 +61,26 @@ async def _render_main(cb, uid: int):
     await _edit(cb, await _status_text(uid), kb.main_kb(s, is_owner=(uid == int(OWNER_ID))))
 
 
+async def _toast(cb, text: str):
+    try:
+        await cb.answer(str(text)[:180], show_alert=False)
+    except Exception:
+        pass
+
+
 async def _render_voices(cb, uid: int):
     u = _ui(uid)
     voices = await db.list_voices(uid)
     mode = (
         "Delete mode ON (jis clip par tap karoge delete ho jayegi)."
         if u["del_mode"]
-        else "Clip par tap karte hi VC mein play hogi."
+        else "Clip ke naam par tap karo — andar Play aur Stop button milega."
     )
-    await _edit(cb, f"**My Voices** ({len(voices)} saved)\n{mode}", kb.voices_kb(voices, u["page"], 10, u["del_mode"]))
+    await _edit(cb, f"**Play Voice** ({len(voices)} saved)\n{mode}", kb.voices_kb(voices, u["page"], 10, u["del_mode"]))
+
+
+async def _render_voice_ctrl(cb, uid: int, v, status: str = "Ready"):
+    await _edit(cb, f"**{v['name']}**\nStatus: {status}", kb.voice_ctrl_kb(v["_id"]))
 
 
 async def _render_add_account(cb):
@@ -134,7 +145,7 @@ async def on_cb(_, cb):
     elif data == "nav:add_v":
         log_ch = await db.get_storage_log_channel(uid)
         if not log_ch:
-            await cb.answer("Pehle Log Channel set karo!", show_alert=True)
+            await cb.answer("Pehle Log Channel set karo!", show_alert=False)
             return
         STATE[uid] = {"step": "add_voice_file"}
         await _edit(cb, "Koi bhi voice, comedy clip ya music file bhejo.", kb.cancel_kb("nav:voices"))
@@ -184,16 +195,37 @@ async def on_cb(_, cb):
     elif data.startswith("v:pg:"):
         _ui(uid)["page"] = int(data.split(":")[2])
         await _render_voices(cb, uid)
+    elif data.startswith("v:open:"):
+        vid = data.split(":")[2]
+        v = await db.get_voice(uid, vid)
+        if not v:
+            await _toast(cb, "Clip nahi mili.")
+            return
+        await _render_voice_ctrl(cb, uid, v, status="Ready")
     elif data.startswith("v:play:"):
         vid = data.split(":")[2]
         v = await db.get_voice(uid, vid)
         if not v:
-            await cb.answer("Clip nahi mili.", show_alert=True)
+            await _toast(cb, "Clip nahi mili.")
             return
-        await cb.answer(f"Playing: {v['name']}")
         ok, m = await engine.play_voice(uid, v)
-        if not ok:
-            await cb.message.reply_text(m)
+        if ok:
+            await _toast(cb, f"Playing: {v['name']}")
+            await _render_voice_ctrl(cb, uid, v, status="Playing...")
+        else:
+            await _toast(cb, m.splitlines()[0])
+            await _render_voice_ctrl(cb, uid, v, status=f"Error: {m[:1200]}")
+    elif data.startswith("v:stop:"):
+        vid = data.split(":")[2]
+        v = await db.get_voice(uid, vid)
+        pdoc = await db.get_default_player(uid)
+        if pdoc:
+            _, m = await engine.stop_audio(uid, pdoc["_id"])
+        else:
+            m = "Koi VC Joiner Account nahi hai."
+        await _toast(cb, m)
+        if v:
+            await _render_voice_ctrl(cb, uid, v, status=m)
     elif data.startswith("v:del:"):
         vid = data.split(":")[2]
         await db.delete_voice(uid, vid)
@@ -219,7 +251,7 @@ async def on_cb(_, cb):
         aid = data.split(":")[2]
         acc = await db.get_account(uid, aid)
         if not acc:
-            await cb.answer("Account nahi mila.", show_alert=True)
+            await cb.answer("Account nahi mila.", show_alert=False)
             return
         online = aid in engine.clients
         in_vc = engine.in_vc.get(aid, False)
@@ -233,7 +265,7 @@ async def on_cb(_, cb):
         aid = data.split(":")[2]
         acc = await db.get_account(uid, aid)
         if not acc or acc["role"] != "player":
-            await cb.answer("Account nahi mila.", show_alert=True)
+            await cb.answer("Account nahi mila.", show_alert=False)
             return
         await db.set_default_player(uid, aid)
         await cb.answer("Default VC Joiner set!")
@@ -242,7 +274,7 @@ async def on_cb(_, cb):
         aid = data.split(":")[2]
         acc = await db.get_account(uid, aid)
         if not acc:
-            await cb.answer("Account nahi mila.", show_alert=True)
+            await cb.answer("Account nahi mila.", show_alert=False)
             return
         await _edit(cb, f"Pakka **{acc['label']}** ko delete karna hai?", kb.account_del_confirm_kb(aid))
     elif data.startswith("acc:delc:"):
@@ -282,16 +314,16 @@ async def on_cb(_, cb):
         pdoc = await db.get_default_player(uid)
         if pdoc:
             _, m = await engine.stop_audio(uid, pdoc["_id"])
-            await cb.answer(m, show_alert=True)
+            await cb.answer(m, show_alert=False)
         else:
-            await cb.answer("Koi VC Joiner Account nahi hai.", show_alert=True)
+            await cb.answer("Koi VC Joiner Account nahi hai.", show_alert=False)
     elif data == "vc:leave":
         pdoc = await db.get_default_player(uid)
         if pdoc:
             _, m = await engine.leave_vc(pdoc["_id"], manual=True)
-            await cb.answer(m, show_alert=True)
+            await cb.answer(m, show_alert=False)
         else:
-            await cb.answer("Koi VC Joiner Account nahi hai.", show_alert=True)
+            await cb.answer("Koi VC Joiner Account nahi hai.", show_alert=False)
     elif data == "vc:auto":
         s = await db.get_settings(uid)
         await db.update_settings(uid, auto_follow=not s.get("auto_follow", True))
