@@ -144,7 +144,10 @@ class VCEngine:
             in_memory=True,
         )
         await client.start()
-        client.add_handler(RawUpdateHandler(lambda c, u, us, ch, _a=aid: self._on_raw_update(c, u, _a)))
+        async def _raw_handler(c, u, us, ch, _a=aid):
+            await self._on_raw_update(c, u, _a)
+
+        client.add_handler(RawUpdateHandler(_raw_handler))
 
         self.clients[aid] = client
         self.roles[aid] = acc_doc["role"]
