@@ -1,0 +1,7 @@
+kurigram
+TgCrypto
+py-tgcalls>=2.0.0,<3.0.0
+motor
+pymongo
+cryptography
+python-dotenv
