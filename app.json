@@ -2,7 +2,14 @@
   "name": "sarkar-vc-soundboard",
   "description": "Private multi-account Telegram VC soundboard bot with Auto-Follow.",
   "repository": "https://github.com/sksahnawaj11-art/sarkar-vc-soundboard",
-  "keywords": ["telegram", "pyrogram", "kurigram", "pytgcalls", "voice-chat", "soundboard"],
+  "keywords": [
+    "telegram",
+    "pyrogram",
+    "kurigram",
+    "pytgcalls",
+    "voice-chat",
+    "soundboard"
+  ],
   "buildpacks": [
     {
       "url": "heroku-community/apt"
@@ -38,8 +45,8 @@
       "required": true
     },
     "FERNET_KEY": {
-      "description": "Session encryption ke liye Fernet key (Termux mein generate karein)",
-      "required": true
+      "description": "Auto-generated secret key (Heroku khud banayega, badalne ki zaroorat nahi)",
+      "generator": "secret"
     },
     "LOG_CHANNEL": {
       "description": "Private log channel ID (-100...) jisme clips save hongi (bot ko admin banayein)",

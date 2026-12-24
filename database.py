@@ -1,4 +1,6 @@
 import uuid
+import base64
+import hashlib
 import time
 from cryptography.fernet import Fernet
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -22,7 +24,11 @@ def db():
 def _get_fernet():
     global _fernet
     if _fernet is None:
-        _fernet = Fernet(FERNET_KEY.encode())
+        raw = FERNET_KEY.strip().encode()
+        try:
+            _fernet = Fernet(raw)
+        except Exception:
+            _fernet = Fernet(base64.urlsafe_b64encode(hashlib.sha256(raw).digest()))
     return _fernet
 
 
