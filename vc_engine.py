@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import time
 import traceback
+import wave
 from pyrogram import Client, raw
 from pyrogram.errors import FloodWait, UserAlreadyParticipant
 from pyrogram.handlers import RawUpdateHandler
@@ -15,8 +16,8 @@ except Exception:
     from pytgcalls.types import MediaStream, StreamEnded
     AudioQuality = None
 
-import wave
-from config import API_ID, API_HASH, OWNER_ID, CACHE_DIR
+from config import API_ID, API_HASH, CACHE_DIR
+import database as db
 
 SILENCE_FILE = os.path.join(CACHE_DIR, "silence.wav")
 
@@ -24,7 +25,12 @@ SILENCE_FILE = os.path.join(CACHE_DIR, "silence.wav")
 def _fix_ld_library_path():
     extra = []
     skip = {"python", "python3", "perl", "gcc", "pkgconfig", "gconv", "dri", "locale"}
-    for base in ("/app/.apt/usr/lib", "/app/.apt/lib", "/usr/lib/x86_64-linux-gnu/pulseaudio", "/usr/lib/x86_64-linux-gnu/blas"):
+    for base in (
+        "/app/.apt/usr/lib",
+        "/app/.apt/lib",
+        "/usr/lib/x86_64-linux-gnu/pulseaudio",
+        "/usr/lib/x86_64-linux-gnu/blas",
+    ):
         if not os.path.isdir(base):
             continue
         for root, _dirs, files in os.walk(base):
@@ -42,7 +48,6 @@ def _fix_ld_library_path():
 
 
 _fix_ld_library_path()
-import database as db
 
 
 def _diag_ffmpeg():
@@ -135,6 +140,8 @@ class VCEngine:
         self.calls = {}
         self.roles = {}
         self.labels = {}
+        self.acc_owner = {}
+        self.client_user_id = {}
         self.current_chat = {}
         self.in_vc = {}
         self.playing = {}
@@ -142,7 +149,18 @@ class VCEngine:
         self.call_to_chat = {}
         self.chat_id_map = {}
         self.last_follow_ts = {}
-        self._lock = asyncio.Lock()
+        self.last_join_ts = {}
+        self.last_left_ts = {}
+        self.manual_leave_ts = {}
+        self._locks = {}
+        self._last_group_scan = {}
+        self._last_dialog_scan = {}
+
+    def _get_lock(self, uid: int):
+        uid = int(uid)
+        if uid not in self._locks:
+            self._locks[uid] = asyncio.Lock()
+        return self._locks[uid]
 
     def set_bot(self, bot_client):
         self.bot = bot_client
@@ -155,21 +173,26 @@ class VCEngine:
             self.chat_id_map[int(s[4:])] = cid
 
     async def refresh_group_map(self):
-        for g in await db.list_groups():
-            self._register_chat_id(g["chat_id"])
+        for g in await db.db().groups.find().to_list(length=500):
+            if g.get("chat_id"):
+                self._register_chat_id(g["chat_id"])
 
     async def load_all_accounts(self):
         await self.refresh_group_map()
         for acc in await db.list_accounts():
+            owner_id = acc.get("owner_id")
+            if owner_id is None or not db.is_allowed_cached(owner_id):
+                continue
             try:
                 await self.start_account(acc)
             except Exception as e:
-                print(f"[Account {acc['label']}] load error: {_fmt_err(e)}")
+                print(f"[Account {acc.get('label')}] load error: {_fmt_err(e)}")
 
     async def start_account(self, acc_doc):
         aid = acc_doc["_id"]
         if aid in self.clients:
             return
+        uid = int(acc_doc["owner_id"])
         session_str = db.decrypt_str(acc_doc["session_enc"])
         client = Client(
             name=f"acc_{aid}",
@@ -179,6 +202,13 @@ class VCEngine:
             in_memory=True,
         )
         await client.start()
+        me_id = int(acc_doc.get("user_id") or 0)
+        try:
+            me = await client.get_me()
+            me_id = me.id
+        except Exception:
+            pass
+
         async def _raw_handler(c, u, us, ch, _a=aid):
             await self._on_raw_update(c, u, _a)
 
@@ -187,6 +217,8 @@ class VCEngine:
         self.clients[aid] = client
         self.roles[aid] = acc_doc["role"]
         self.labels[aid] = acc_doc["label"]
+        self.acc_owner[aid] = uid
+        self.client_user_id[aid] = me_id
         self.in_vc[aid] = False
         self.playing[aid] = False
         self.is_muted[aid] = True
@@ -217,8 +249,23 @@ class VCEngine:
                 await cl.stop()
             except Exception:
                 pass
-        for d in (self.roles, self.labels, self.current_chat, self.in_vc, self.playing, self.is_muted):
+        for d in (
+            self.roles,
+            self.labels,
+            self.acc_owner,
+            self.client_user_id,
+            self.current_chat,
+            self.in_vc,
+            self.playing,
+            self.is_muted,
+        ):
             d.pop(aid, None)
+
+    async def stop_user_accounts(self, uid: int):
+        uid = int(uid)
+        aids = [aid for aid, owner in list(self.acc_owner.items()) if owner == uid]
+        for aid in aids:
+            await self.stop_account(aid)
 
     async def stop_all(self):
         for aid in list(self.clients.keys()):
@@ -244,26 +291,42 @@ class VCEngine:
 
     async def _on_raw_update(self, client, update, aid):
         tname = type(update).__name__
+        uid = self.acc_owner.get(aid)
+        if not uid or not db.is_allowed_cached(uid):
+            return
         try:
             if tname == "UpdateGroupCall":
                 call = getattr(update, "call", None)
                 cid = self._extract_chat_id(update)
-                if call and getattr(call, "id", None) and cid:
-                    self.call_to_chat[call.id] = cid
+                if call and cid:
+                    if type(call).__name__ == "GroupCallDiscarded":
+                        self.call_to_chat.pop(getattr(call, "id", None), None)
+                        asyncio.create_task(self.handle_user_left_vc(uid, cid, instant=True))
+                    elif getattr(call, "id", None):
+                        self.call_to_chat[call.id] = cid
             elif tname == "UpdateGroupCallParticipants":
                 call = getattr(update, "call", None)
                 cid = self.call_to_chat.get(getattr(call, "id", None))
                 if not cid:
                     return
                 for p in getattr(update, "participants", []):
-                    uid = getattr(getattr(p, "peer", None), "user_id", None)
-                    if uid == OWNER_ID and not getattr(p, "left", False):
-                        asyncio.create_task(self.handle_owner_joined_vc(cid))
+                    p_uid = getattr(getattr(p, "peer", None), "user_id", None)
+                    is_self_user = bool(
+                        getattr(p, "is_self", False) and self.client_user_id.get(aid) == uid
+                    )
+                    if p_uid == uid or is_self_user:
+                        if getattr(p, "left", False):
+                            asyncio.create_task(self.handle_user_left_vc(uid, cid))
+                        else:
+                            self.last_join_ts[(uid, cid)] = time.time()
+                            self.manual_leave_ts.pop((uid, cid), None)
+                            asyncio.create_task(self.handle_user_joined_vc(uid, cid))
                         break
         except Exception:
             pass
 
-    async def _is_owner_in_vc(self, client, chat_id):
+    async def _is_user_in_vc(self, client, chat_id, uid, scanner_aid=None):
+        """Returns True (in VC), False (definitely not in VC / call ended), or None (transient error)."""
         try:
             peer = await client.resolve_peer(chat_id)
             if isinstance(peer, raw.types.InputPeerChannel):
@@ -276,43 +339,84 @@ class VCEngine:
             if not call:
                 return False
             self.call_to_chat[call.id] = chat_id
+
+            target_peers = []
+            try:
+                tp = await client.resolve_peer(uid)
+                if isinstance(tp, (raw.types.InputPeerUser, raw.types.InputPeerSelf)):
+                    target_peers = [tp]
+            except Exception:
+                pass
+
+            if target_peers:
+                try:
+                    parts = await client.invoke(
+                        raw.functions.phone.GetGroupParticipants(
+                            call=call, ids=target_peers, sources=[], offset="", limit=10
+                        )
+                    )
+                    for p in getattr(parts, "participants", []):
+                        p_uid = getattr(getattr(p, "peer", None), "user_id", None)
+                        is_self_u = bool(
+                            getattr(p, "is_self", False)
+                            and scanner_aid
+                            and self.client_user_id.get(scanner_aid) == uid
+                        )
+                        if (p_uid == uid or is_self_u) and not getattr(p, "left", False):
+                            return True
+                    return False
+                except FloodWait as fw:
+                    await asyncio.sleep(min(fw.value, 30))
+                    return None
+                except Exception:
+                    pass
+
             parts = await client.invoke(
                 raw.functions.phone.GetGroupParticipants(
                     call=call, ids=[], sources=[], offset="", limit=100
                 )
             )
             for p in getattr(parts, "participants", []):
-                uid = getattr(getattr(p, "peer", None), "user_id", None)
-                if uid == OWNER_ID and not getattr(p, "left", False):
+                p_uid = getattr(getattr(p, "peer", None), "user_id", None)
+                is_self_u = bool(
+                    getattr(p, "is_self", False)
+                    and scanner_aid
+                    and self.client_user_id.get(scanner_aid) == uid
+                )
+                if (p_uid == uid or is_self_u) and not getattr(p, "left", False):
                     return True
+            return False
         except FloodWait as fw:
-            await asyncio.sleep(min(fw.value, 45))
-        except Exception:
-            pass
-        return False
+            await asyncio.sleep(min(fw.value, 30))
+            return None
+        except Exception as e:
+            ename = type(e).__name__
+            if "GroupcallInvalid" in ename or "CallNotFound" in ename:
+                return False
+            return None
 
-    async def find_owner_vc(self):
-        tracker_doc = await db.get_tracker()
-        scanner = None
-        using_tracker = False
+    async def _get_scanner(self, uid: int):
+        tracker_doc = await db.get_tracker(uid)
         if tracker_doc and tracker_doc["_id"] in self.clients:
-            scanner = self.clients[tracker_doc["_id"]]
-            using_tracker = True
-        else:
-            pdoc = await db.get_default_player()
-            if pdoc and pdoc["_id"] in self.clients:
-                scanner = self.clients[pdoc["_id"]]
+            return self.clients[tracker_doc["_id"]], tracker_doc["_id"], True
+        pdoc = await db.get_default_player(uid)
+        if pdoc and pdoc["_id"] in self.clients:
+            return self.clients[pdoc["_id"]], pdoc["_id"], False
+        return None, None, False
+
+    async def find_user_vc(self, uid: int, force_dialogs=False):
+        scanner, scanner_aid, using_tracker = await self._get_scanner(uid)
         if not scanner:
             return None, None
 
-        for g in await db.list_groups():
+        for g in await db.list_groups(uid):
             cid = int(g["chat_id"])
             self._register_chat_id(cid)
-            if await self._is_owner_in_vc(scanner, cid):
+            if await self._is_user_in_vc(scanner, cid, uid, scanner_aid) is True:
                 return cid, g.get("title", str(cid))
-            await asyncio.sleep(0.4)
+            await asyncio.sleep(0.25)
 
-        if using_tracker:
+        if using_tracker and force_dialogs:
             checked = 0
             async for dlg in scanner.get_dialogs(limit=60):
                 if checked >= 30:
@@ -322,70 +426,139 @@ class VCEngine:
                     continue
                 checked += 1
                 self._register_chat_id(chat.id)
-                if await self._is_owner_in_vc(scanner, chat.id):
+                if await self._is_user_in_vc(scanner, chat.id, uid, scanner_aid) is True:
                     title = chat.title or str(chat.id)
-                    existing = await db.get_group(chat.id)
+                    existing = await db.get_group(uid, chat.id)
                     inv = (existing.get("invite_link") if existing else "") or (
                         f"https://t.me/{chat.username}" if chat.username else ""
                     )
-                    await db.add_group(chat.id, title, inv)
+                    await db.add_group(uid, chat.id, title, inv)
                     return chat.id, title
-                await asyncio.sleep(0.4)
+                await asyncio.sleep(0.25)
         return None, None
 
     async def auto_follow_loop(self):
         while True:
             try:
-                s = await db.get_settings()
-                interval = max(8, int(s.get("follow_interval", 10)))
-                if s.get("auto_follow"):
-                    pdoc = await db.get_default_player()
-                    if pdoc and pdoc["_id"] in self.calls:
+                active_uids = sorted({
+                    owner for aid, owner in list(self.acc_owner.items())
+                    if aid in self.calls and db.is_allowed_cached(owner)
+                })
+                now = time.time()
+                for uid in active_uids:
+                    try:
+                        s = await db.get_settings(uid)
+                        if not s.get("auto_follow", True):
+                            continue
+                        pdoc = await db.get_default_player(uid)
+                        if not pdoc or pdoc["_id"] not in self.calls:
+                            continue
                         aid = pdoc["_id"]
-                        cid, title = await self.find_owner_vc()
-                        if cid and (not self.in_vc.get(aid) or self.current_chat.get(aid) != cid):
-                            await self.handle_owner_joined_vc(cid, title)
-                await asyncio.sleep(interval)
+
+                        # Fast 1-2s auto-leave check while VC Joiner is in a VC
+                        if self.in_vc.get(aid) and self.current_chat.get(aid):
+                            if self.client_user_id.get(aid) == uid:
+                                continue
+                            cid = self.current_chat[aid]
+                            scanner, scanner_aid, _ = await self._get_scanner(uid)
+                            if scanner:
+                                present = await self._is_user_in_vc(scanner, cid, uid, scanner_aid)
+                                if present is False:
+                                    await asyncio.sleep(0.4)
+                                    confirm = await self._is_user_in_vc(scanner, cid, uid, scanner_aid)
+                                    if confirm is False:
+                                        await self.handle_user_left_vc(uid, cid, instant=True)
+                            continue
+
+                        # Idle search: check saved groups every 6s, full dialogs every 25s
+                        if now - self._last_group_scan.get(uid, 0) < 6:
+                            continue
+                        self._last_group_scan[uid] = now
+                        scan_dialogs = (now - self._last_dialog_scan.get(uid, 0)) >= 25
+                        if scan_dialogs:
+                            self._last_dialog_scan[uid] = now
+                        cid, title = await self.find_user_vc(uid, force_dialogs=scan_dialogs)
+                        if cid and (now - self.manual_leave_ts.get((uid, cid), 0)) >= 25:
+                            await self.handle_user_joined_vc(uid, cid, title)
+                    except Exception:
+                        pass
+                await asyncio.sleep(1.5)
             except asyncio.CancelledError:
                 break
             except Exception:
-                await asyncio.sleep(10)
+                await asyncio.sleep(3)
 
-    async def handle_owner_joined_vc(self, chat_id, title=None):
-        s = await db.get_settings()
-        if not s.get("auto_follow"):
+    async def handle_user_joined_vc(self, uid: int, chat_id: int, title=None):
+        s = await db.get_settings(uid)
+        if not s.get("auto_follow", True):
             return
         now = time.time()
-        if now - self.last_follow_ts.get(chat_id, 0) < 20:
+        if now - self.manual_leave_ts.get((uid, chat_id), 0) < 25:
             return
-        self.last_follow_ts[chat_id] = now
-
-        pdoc = await db.get_default_player()
+        pdoc = await db.get_default_player(uid)
         if not pdoc or pdoc["_id"] not in self.calls:
             return
         aid = pdoc["_id"]
         if self.in_vc.get(aid) and self.current_chat.get(aid) == chat_id:
             return
+        if now - self.last_follow_ts.get((uid, chat_id), 0) < 6:
+            return
+        self.last_follow_ts[(uid, chat_id)] = now
 
-        ok, msg = await self.join_vc_silent(aid, chat_id)
+        ok, msg = await self.join_vc_silent(uid, aid, chat_id)
         if ok:
-            await db.update_settings(active_group=chat_id)
+            await db.update_settings(uid, active_group=chat_id)
             if self.bot:
-                g = await db.get_group(chat_id)
+                g = await db.get_group(uid, chat_id)
                 gname = title or (g["title"] if g else str(chat_id))
                 try:
                     import keyboards as kb
                     await self.bot.send_message(
-                        OWNER_ID,
+                        uid,
                         f"Auto-Follow: `{pdoc['label']}` silently VC mein aa gaya hai.\nGroup: **{gname}**",
                         reply_markup=kb.quick_vc_kb(),
                     )
                 except Exception:
                     pass
         else:
-            print(f"[Auto-Follow failed] {chat_id}: {msg}")
+            print(f"[Auto-Follow failed] uid={uid} chat={chat_id}: {msg}")
 
-    async def _ensure_joined_chat(self, client, chat_id):
+    async def handle_user_left_vc(self, uid: int, chat_id: int, instant=False):
+        s = await db.get_settings(uid)
+        if not s.get("auto_follow", True):
+            return
+        pdoc = await db.get_default_player(uid)
+        if not pdoc or pdoc["_id"] not in self.calls:
+            return
+        aid = pdoc["_id"]
+        if not self.in_vc.get(aid) or self.current_chat.get(aid) != chat_id:
+            return
+        if self.client_user_id.get(aid) == uid:
+            return
+
+        token = time.time()
+        self.last_left_ts[(uid, chat_id)] = token
+        if not instant:
+            await asyncio.sleep(0.8)
+            if self.last_left_ts.get((uid, chat_id)) != token:
+                return
+            if self.last_join_ts.get((uid, chat_id), 0) > token:
+                return
+            if not self.in_vc.get(aid) or self.current_chat.get(aid) != chat_id:
+                return
+
+        self.last_follow_ts.pop((uid, chat_id), None)
+        ok, _ = await self.leave_vc(aid, manual=False)
+        if ok and self.bot:
+            try:
+                await self.bot.send_message(
+                    uid,
+                    f"Auto-Follow: `{pdoc['label']}` VC se auto-leave kar gaya.",
+                )
+            except Exception:
+                pass
+
+    async def _ensure_joined_chat(self, uid: int, client, chat_id):
         try:
             await client.get_chat(chat_id)
             return True, ""
@@ -398,7 +571,7 @@ class VCEngine:
             return True, ""
         except Exception:
             pass
-        g = await db.get_group(chat_id)
+        g = await db.get_group(uid, chat_id)
         link = (g.get("invite_link") if g else "") or ""
         if link:
             try:
@@ -408,10 +581,10 @@ class VCEngine:
             except UserAlreadyParticipant:
                 return True, ""
             except Exception as e:
-                return False, f"VC Account group join nahi kar paya: {_fmt_err(e)}"
+                return False, f"VC Joiner Account group join nahi kar paya: {_fmt_err(e)}"
         return False, (
-            "VC Account is group mein nahi hai ya peer nahi mila. "
-            "Pehle VC Account ko is group mein add karo (ya Settings -> Add Group Link se invite link daalo)."
+            "VC Joiner Account is group mein nahi hai ya peer nahi mila. "
+            "Pehle VC Joiner Account ko group mein add karo (ya Add Group Link se invite link daalo)."
         )
 
     async def _call_play(self, call, chat_id, path, already_in=False):
@@ -421,10 +594,10 @@ class VCEngine:
         except (TypeError, AttributeError):
             await _safe_call(call, methods, chat_id, MediaStream(path))
 
-    async def join_vc_silent(self, aid, chat_id):
-        async with self._lock:
-            if aid not in self.calls:
-                return False, "VC Account online nahi hai."
+    async def join_vc_silent(self, uid: int, aid: str, chat_id: int):
+        async with self._get_lock(uid):
+            if aid not in self.calls or self.acc_owner.get(aid) != int(uid):
+                return False, "VC Joiner Account online nahi hai."
             try:
                 ensure_silence_file()
             except Exception as e:
@@ -432,9 +605,13 @@ class VCEngine:
 
             cl = self.clients[aid]
             call = self.calls[aid]
-            ok_chat, chat_err = await self._ensure_joined_chat(cl, chat_id)
+            ok_chat, chat_err = await self._ensure_joined_chat(uid, cl, chat_id)
             if not ok_chat:
                 return False, chat_err
+
+            ok_ff, ff_err = _ffmpeg_ok_or_error()
+            if not ok_ff:
+                return False, ff_err
 
             old_cid = self.current_chat.get(aid)
             if old_cid and old_cid != chat_id and self.in_vc.get(aid):
@@ -443,9 +620,6 @@ class VCEngine:
                 except Exception:
                     pass
 
-            ok_ff, ff_err = _ffmpeg_ok_or_error()
-            if not ok_ff:
-                return False, ff_err
             try:
                 await self._call_play(call, chat_id, SILENCE_FILE, already_in=False)
             except Exception as e:
@@ -456,17 +630,21 @@ class VCEngine:
             self.in_vc[aid] = True
             self.playing[aid] = False
             self.is_muted[aid] = True
+            self.manual_leave_ts.pop((int(uid), chat_id), None)
             try:
                 await _safe_call(call, ["mute", "mute_stream"], chat_id)
             except Exception as e:
                 print(f"[Mute warn] {_fmt_err(e)}")
             return True, "VC silently join ho gayi."
 
-    async def leave_vc(self, aid):
+    async def leave_vc(self, aid: str, manual: bool = False):
         if aid not in self.calls:
-            return False, "Account active nahi hai."
+            return False, "VC Joiner Account active nahi hai."
+        uid = self.acc_owner.get(aid)
         cid = self.current_chat.get(aid)
         if cid:
+            if manual and uid:
+                self.manual_leave_ts[(int(uid), cid)] = time.time()
             try:
                 await _safe_call(self.calls[aid], ["leave_call", "leave_group_call"], cid)
             except Exception:
@@ -476,48 +654,50 @@ class VCEngine:
         self.current_chat.pop(aid, None)
         return True, "VC leave kar di."
 
-    async def download_voice(self, voice_doc):
+    async def download_voice(self, uid: int, voice_doc):
         path = os.path.join(CACHE_DIR, f"{voice_doc['_id']}.{voice_doc.get('ext', 'ogg')}")
         if os.path.exists(path) and os.path.getsize(path) > 100:
             return path
-        log_ch = await db.get_log_channel()
+        log_ch = int(voice_doc.get("stored_chat_id") or await db.get_storage_log_channel(uid))
         if not log_ch:
-            raise RuntimeError("LOG_CHANNEL set nahi hai.")
+            raise RuntimeError("Log Channel set nahi hai.")
         msg = await self.bot.get_messages(log_ch, voice_doc["log_msg_id"])
-        dl = await msg.download(file_name=path)
-        return dl
+        return await msg.download(file_name=path)
 
-    async def play_voice(self, voice_doc, aid=None, chat_id=None):
-        s = await db.get_settings()
+    async def play_voice(self, uid: int, voice_doc, aid=None, chat_id=None):
+        if int(voice_doc.get("owner_id", -1)) != int(uid):
+            return False, "Clip nahi mili."
+        s = await db.get_settings(uid)
         if not aid:
-            pdoc = await db.get_default_player()
+            pdoc = await db.get_default_player(uid)
             if not pdoc:
-                return False, "Pehle Accounts mein VC Account add karo."
+                return False, "Pehle Add Account mein VC Joiner Account add karo."
             aid = pdoc["_id"]
-        if aid not in self.calls:
-            return False, "VC Account offline hai."
+        if aid not in self.calls or self.acc_owner.get(aid) != int(uid):
+            return False, "VC Joiner Account offline hai."
         if not chat_id:
             chat_id = self.current_chat.get(aid) or s.get("active_group")
         if not chat_id:
-            cid, _ = await self.find_owner_vc()
+            cid, _ = await self.find_user_vc(uid, force_dialogs=True)
             chat_id = cid
         if not chat_id:
             return False, "Koi active VC nahi mili. Pehle VC join karke Follow Me dabao."
 
-        ok_chat, chat_err = await self._ensure_joined_chat(self.clients[aid], chat_id)
+        ok_chat, chat_err = await self._ensure_joined_chat(uid, self.clients[aid], chat_id)
         if not ok_chat:
             return False, chat_err
 
+        ok_ff, ff_err = _ffmpeg_ok_or_error()
+        if not ok_ff:
+            return False, ff_err
+
         try:
-            path = await self.download_voice(voice_doc)
+            path = await self.download_voice(uid, voice_doc)
         except Exception as e:
             return False, f"Clip download error: {_fmt_err(e)}"
 
         call = self.calls[aid]
         already_in = bool(self.in_vc.get(aid) and self.current_chat.get(aid) == chat_id)
-        ok_ff, ff_err = _ffmpeg_ok_or_error()
-        if not ok_ff:
-            return False, ff_err
         try:
             await self._call_play(call, chat_id, path, already_in=already_in)
         except Exception as e:
@@ -533,12 +713,12 @@ class VCEngine:
             await _safe_call(call, ["unmute", "unmute_stream"], chat_id)
         except Exception as e:
             print(f"[Unmute warn] {_fmt_err(e)}")
-        await db.update_settings(active_group=chat_id)
+        await db.update_settings(uid, active_group=chat_id)
         return True, f"Playing: {voice_doc['name']}"
 
-    async def stop_audio(self, aid):
-        if aid not in self.calls:
-            return False, "VC Account online nahi hai."
+    async def stop_audio(self, uid: int, aid: str):
+        if aid not in self.calls or self.acc_owner.get(aid) != int(uid):
+            return False, "VC Joiner Account online nahi hai."
         cid = self.current_chat.get(aid)
         self.playing[aid] = False
         if not cid or not self.in_vc.get(aid):
@@ -552,17 +732,20 @@ class VCEngine:
             print(f"[Stop warn] {_fmt_err(e)}")
         return True, "Audio stop ho gayi."
 
-    async def stop_all(self):
+    async def stop_all_audio(self):
         for aid in list(self.calls.keys()):
-            await self.stop_audio(aid)
+            uid = self.acc_owner.get(aid)
+            if uid:
+                await self.stop_audio(uid, aid)
 
     async def _on_stream_end(self, aid, chat_id):
         if aid not in self.calls or not self.in_vc.get(aid):
             return
         if chat_id and self.current_chat.get(aid) != chat_id:
             return
-        if self.playing.get(aid):
-            await self.stop_audio(aid)
+        uid = self.acc_owner.get(aid)
+        if self.playing.get(aid) and uid:
+            await self.stop_audio(uid, aid)
         elif self.current_chat.get(aid):
             try:
                 ensure_silence_file()

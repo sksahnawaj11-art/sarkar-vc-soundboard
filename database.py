@@ -1,16 +1,15 @@
-import uuid
 import base64
 import hashlib
 import time
+import uuid
 from cryptography.fernet import Fernet
 from motor.motor_asyncio import AsyncIOMotorClient
-from config import MONGO_URL, FERNET_KEY, LOG_CHANNEL
+from config import MONGO_URL, FERNET_KEY, LOG_CHANNEL, OWNER_ID
 
 _client = None
 _db = None
 _fernet = None
-
-DEFAULT_CATEGORIES = ["Comedy", "Music", "Dialogue", "Other"]
+_allowed_cache = {int(OWNER_ID)}
 
 
 def db():
@@ -44,19 +43,92 @@ def decrypt_str(val: str) -> str:
     return _get_fernet().decrypt(val.encode()).decode()
 
 
-async def get_settings():
-    doc = await db().settings.find_one({"_id": "main"})
+def is_allowed_cached(uid: int) -> bool:
+    return int(uid) in _allowed_cache
+
+
+async def load_admins_cache():
+    _allowed_cache.clear()
+    _allowed_cache.add(int(OWNER_ID))
+    docs = await db().admins.find().to_list(length=500)
+    for d in docs:
+        try:
+            _allowed_cache.add(int(d["user_id"]))
+        except Exception:
+            pass
+
+
+async def add_admin(user_id: int, name: str = "", username: str = ""):
+    uid = int(user_id)
+    doc = {
+        "_id": str(uid),
+        "user_id": uid,
+        "name": (name or str(uid))[:40],
+        "username": (username or "").lstrip("@")[:40],
+        "added_at": int(time.time()),
+    }
+    await db().admins.update_one({"_id": str(uid)}, {"$set": doc}, upsert=True)
+    _allowed_cache.add(uid)
+    return doc
+
+
+async def remove_admin(user_id: int):
+    uid = int(user_id)
+    if uid == int(OWNER_ID):
+        return False
+    await db().admins.delete_one({"_id": str(uid)})
+    _allowed_cache.discard(uid)
+    return True
+
+
+async def list_admins():
+    return await db().admins.find().sort("added_at", 1).to_list(length=500)
+
+
+async def migrate_legacy_to_owner():
+    oid = int(OWNER_ID)
+    await db().accounts.update_many({"owner_id": {"$exists": False}}, {"$set": {"owner_id": oid}})
+    await db().voices.update_many({"owner_id": {"$exists": False}}, {"$set": {"owner_id": oid}})
+
+    old_groups = await db().groups.find({"owner_id": {"$exists": False}}).to_list(length=500)
+    for g in old_groups:
+        cid = int(g["chat_id"])
+        new_id = f"{oid}:{cid}"
+        exists = await db().groups.find_one({"_id": new_id})
+        if not exists:
+            await db().groups.insert_one({
+                "_id": new_id,
+                "owner_id": oid,
+                "chat_id": cid,
+                "title": g.get("title", str(cid)),
+                "invite_link": g.get("invite_link", ""),
+                "created_at": g.get("created_at", int(time.time())),
+            })
+        await db().groups.delete_one({"_id": g["_id"]})
+
+    old_set = await db().settings.find_one({"_id": "main"})
+    new_set = await db().settings.find_one({"_id": f"u_{oid}"})
+    if old_set and not new_set:
+        migrated = dict(old_set)
+        migrated["_id"] = f"u_{oid}"
+        migrated["owner_id"] = oid
+        if not migrated.get("log_channel") and LOG_CHANNEL:
+            migrated["log_channel"] = int(LOG_CHANNEL)
+        await db().settings.insert_one(migrated)
+
+
+async def get_settings(owner_id: int):
+    uid = int(owner_id)
+    sid = f"u_{uid}"
+    doc = await db().settings.find_one({"_id": sid})
     defaults = {
-        "_id": "main",
-        "stay_mode": True,
-        "one_tap": True,
-        "interrupt": True,
+        "_id": sid,
+        "owner_id": uid,
         "auto_follow": True,
-        "volume": 100,
         "active_group": None,
         "active_player": None,
-        "log_channel": LOG_CHANNEL,
-        "follow_interval": 10,
+        "log_channel": int(LOG_CHANNEL) if uid == int(OWNER_ID) else 0,
+        "follow_interval": 6,
     }
     if not doc:
         await db().settings.insert_one(defaults)
@@ -67,32 +139,47 @@ async def get_settings():
     return doc
 
 
-async def update_settings(**kwargs):
-    await db().settings.update_one({"_id": "main"}, {"$set": kwargs}, upsert=True)
-    return await get_settings()
+async def update_settings(owner_id: int, **kwargs):
+    uid = int(owner_id)
+    kwargs["owner_id"] = uid
+    await db().settings.update_one({"_id": f"u_{uid}"}, {"$set": kwargs}, upsert=True)
+    return await get_settings(uid)
 
 
-async def get_log_channel():
-    s = await get_settings()
+async def get_storage_log_channel(owner_id: int):
+    s = await get_settings(owner_id)
     return int(s.get("log_channel") or LOG_CHANNEL or 0)
 
 
-async def add_account(label, role, session_str, user_id, username="", phone_hint="", is_default=False):
+async def get_log_channel_label(owner_id: int):
+    uid = int(owner_id)
+    s = await get_settings(uid)
+    custom = int(s.get("log_channel") or 0)
+    if uid == int(OWNER_ID):
+        val = custom or int(LOG_CHANNEL or 0)
+        return f"`{val}`" if val else "`Not Set`"
+    if custom:
+        return f"`{custom}`"
+    return "`Default (Private)`" if LOG_CHANNEL else "`Not Set`"
+
+
+async def add_account(owner_id: int, label, role, session_str, user_id, username="", is_default=False):
+    uid = int(owner_id)
     aid = short_id()
     if role == "player" and is_default:
-        await db().accounts.update_many({"role": "player"}, {"$set": {"is_default": False}})
+        await db().accounts.update_many({"owner_id": uid, "role": "player"}, {"$set": {"is_default": False}})
     elif role == "player":
-        existing = await db().accounts.count_documents({"role": "player"})
+        existing = await db().accounts.count_documents({"owner_id": uid, "role": "player"})
         if existing == 0:
             is_default = True
     doc = {
         "_id": aid,
-        "label": label,
+        "owner_id": uid,
+        "label": (label or "Account")[:30],
         "role": role,
         "session_enc": encrypt_str(session_str),
         "user_id": int(user_id),
         "username": username or "",
-        "phone_hint": phone_hint or "",
         "is_default": bool(is_default),
         "created_at": int(time.time()),
     }
@@ -100,67 +187,59 @@ async def add_account(label, role, session_str, user_id, username="", phone_hint
     return doc
 
 
-async def list_accounts(role=None):
-    q = {"role": role} if role else {}
-    return await db().accounts.find(q).sort("created_at", 1).to_list(length=50)
+async def list_accounts(owner_id=None, role=None):
+    q = {}
+    if owner_id is not None:
+        q["owner_id"] = int(owner_id)
+    if role:
+        q["role"] = role
+    return await db().accounts.find(q).sort("created_at", 1).to_list(length=200)
 
 
-async def get_account(aid):
-    return await db().accounts.find_one({"_id": aid})
+async def get_account(owner_id: int, aid: str):
+    return await db().accounts.find_one({"_id": aid, "owner_id": int(owner_id)})
 
 
-async def get_default_player():
-    s = await get_settings()
+async def get_default_player(owner_id: int):
+    uid = int(owner_id)
+    s = await get_settings(uid)
     if s.get("active_player"):
-        doc = await get_account(s["active_player"])
+        doc = await get_account(uid, s["active_player"])
         if doc and doc.get("role") == "player":
             return doc
-    doc = await db().accounts.find_one({"role": "player", "is_default": True})
+    doc = await db().accounts.find_one({"owner_id": uid, "role": "player", "is_default": True})
     if doc:
         return doc
-    return await db().accounts.find_one({"role": "player"})
+    return await db().accounts.find_one({"owner_id": uid, "role": "player"})
 
 
-async def get_tracker():
-    return await db().accounts.find_one({"role": "tracker"}, sort=[("created_at", -1)])
+async def get_tracker(owner_id: int):
+    return await db().accounts.find_one(
+        {"owner_id": int(owner_id), "role": "tracker"},
+        sort=[("created_at", -1)],
+    )
 
 
-async def set_default_player(aid):
-    await db().accounts.update_many({"role": "player"}, {"$set": {"is_default": False}})
-    await db().accounts.update_one({"_id": aid, "role": "player"}, {"$set": {"is_default": True}})
-    await update_settings(active_player=aid)
+async def set_default_player(owner_id: int, aid: str):
+    uid = int(owner_id)
+    await db().accounts.update_many({"owner_id": uid, "role": "player"}, {"$set": {"is_default": False}})
+    await db().accounts.update_one({"_id": aid, "owner_id": uid, "role": "player"}, {"$set": {"is_default": True}})
+    await update_settings(uid, active_player=aid)
 
 
-async def delete_account(aid):
-    await db().accounts.delete_one({"_id": aid})
+async def delete_account(owner_id: int, aid: str):
+    await db().accounts.delete_one({"_id": aid, "owner_id": int(owner_id)})
 
 
-async def list_categories():
-    docs = await db().categories.find().sort("created_at", 1).to_list(length=50)
-    names = list(DEFAULT_CATEGORIES)
-    for d in docs:
-        if d["name"] not in names:
-            names.append(d["name"])
-    return names
-
-
-async def add_category(name):
-    name = name.strip()[:20]
-    if not name:
-        return None
-    exists = await db().categories.find_one({"name": name})
-    if not exists and name not in DEFAULT_CATEGORIES:
-        await db().categories.insert_one({"_id": short_id(), "name": name, "created_at": int(time.time())})
-    return name
-
-
-async def add_voice(name, category, log_msg_id, file_id, ext="ogg"):
+async def add_voice(owner_id: int, name, log_msg_id, file_id, ext="ogg", stored_chat_id=0):
+    uid = int(owner_id)
     vid = short_id()
     doc = {
         "_id": vid,
+        "owner_id": uid,
         "name": name.strip()[:30],
-        "category": category,
         "log_msg_id": int(log_msg_id),
+        "stored_chat_id": int(stored_chat_id),
         "file_id": file_id,
         "ext": ext,
         "created_at": int(time.time()),
@@ -169,43 +248,41 @@ async def add_voice(name, category, log_msg_id, file_id, ext="ogg"):
     return doc
 
 
-async def list_voices(category="All"):
-    q = {} if category == "All" else {"category": category}
-    return await db().voices.find(q).sort("created_at", -1).to_list(length=500)
+async def list_voices(owner_id: int):
+    return await db().voices.find({"owner_id": int(owner_id)}).sort("created_at", -1).to_list(length=500)
 
 
-async def get_voice(vid):
-    return await db().voices.find_one({"_id": vid})
+async def get_voice(owner_id: int, vid: str):
+    return await db().voices.find_one({"_id": vid, "owner_id": int(owner_id)})
 
 
-async def rename_voice(vid, new_name):
-    await db().voices.update_one({"_id": vid}, {"$set": {"name": new_name.strip()[:30]}})
+async def delete_voice(owner_id: int, vid: str):
+    await db().voices.delete_one({"_id": vid, "owner_id": int(owner_id)})
 
 
-async def delete_voice(vid):
-    await db().voices.delete_one({"_id": vid})
-
-
-async def add_group(chat_id, title, invite_link=""):
-    chat_id = int(chat_id)
+async def add_group(owner_id: int, chat_id, title, invite_link=""):
+    uid = int(owner_id)
+    cid = int(chat_id)
+    gid = f"{uid}:{cid}"
     doc = {
-        "_id": str(chat_id),
-        "chat_id": chat_id,
-        "title": title[:40],
+        "_id": gid,
+        "owner_id": uid,
+        "chat_id": cid,
+        "title": (title or str(cid))[:40],
         "invite_link": invite_link or "",
         "created_at": int(time.time()),
     }
-    await db().groups.update_one({"_id": str(chat_id)}, {"$set": doc}, upsert=True)
+    await db().groups.update_one({"_id": gid}, {"$set": doc}, upsert=True)
     return doc
 
 
-async def list_groups():
-    return await db().groups.find().sort("created_at", -1).to_list(length=100)
+async def list_groups(owner_id: int):
+    return await db().groups.find({"owner_id": int(owner_id)}).sort("created_at", -1).to_list(length=100)
 
 
-async def get_group(chat_id):
-    return await db().groups.find_one({"_id": str(int(chat_id))})
+async def get_group(owner_id: int, chat_id):
+    return await db().groups.find_one({"_id": f"{int(owner_id)}:{int(chat_id)}"})
 
 
-async def delete_group(chat_id):
-    await db().groups.delete_one({"_id": str(int(chat_id))})
+async def delete_group(owner_id: int, chat_id):
+    await db().groups.delete_one({"_id": f"{int(owner_id)}:{int(chat_id)}"})

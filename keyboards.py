@@ -25,12 +25,21 @@ def btn(text, data=None, url=None, style=None):
         return InlineKeyboardButton(text, **kw)
 
 
-def main_kb():
-    return InlineKeyboardMarkup([
+def main_kb(settings, is_owner=False):
+    af = settings.get("auto_follow", True)
+    rows = [
         [btn("My Voices", "nav:voices", style="success"), btn("Add Voice", "nav:add_v", style="primary")],
         [btn("Follow Me", "vc:follow", style="success"), btn("Stop", "vc:stop", style="danger")],
-        [btn("Accounts", "nav:acc", style="primary"), btn("Settings", "nav:set", style="primary")],
-    ])
+        [
+            btn(f"Auto-Follow: {'ON' if af else 'OFF'}", "vc:auto", style="success" if af else "danger"),
+            btn("Leave VC", "vc:leave", style="danger"),
+        ],
+        [btn("Add Account", "nav:add_acc", style="success"), btn("My Accounts", "nav:acc", style="primary")],
+        [btn("Add Group Link", "vc:add_g", style="primary"), btn("Log Channel", "set:log", style="primary")],
+    ]
+    if is_owner:
+        rows.append([btn("Admins", "nav:admins", style="primary")])
+    return InlineKeyboardMarkup(rows)
 
 
 def quick_vc_kb():
@@ -47,7 +56,7 @@ def cancel_kb(back_data="nav:main"):
 def voice_saved_kb(vid):
     return InlineKeyboardMarkup([
         [btn("Play Now", f"v:play:{vid}", style="success"), btn("Delete", f"v:del:{vid}", style="danger")],
-        [btn("My Voices", "nav:voices", style="primary")],
+        [btn("My Voices", "nav:voices", style="primary"), btn("Menu", "nav:main", style="primary")],
     ])
 
 
@@ -84,11 +93,16 @@ def voices_kb(voices, page, per_page, delete_mode=False):
     return InlineKeyboardMarkup(rows)
 
 
+def add_account_kb():
+    return InlineKeyboardMarkup([
+        [btn("Add VC Joiner Account (Alt)", "acc:add_pl", style="success")],
+        [btn("Add Mera Main Account (Track)", "acc:add_tr", style="primary")],
+        [btn("My Accounts", "nav:acc", style="primary"), btn("Back", "nav:main", style="primary")],
+    ])
+
+
 def accounts_kb(accounts):
-    rows = [[
-        btn("Add VC Account", "acc:add_pl", style="success"),
-        btn("Add Main Account", "acc:add_tr", style="primary"),
-    ]]
+    rows = [[btn("Add Account", "nav:add_acc", style="success")]]
     buf = []
     for a in accounts:
         if a["role"] == "player":
@@ -127,16 +141,13 @@ def account_del_confirm_kb(aid):
     ])
 
 
-def settings_kb(s):
-    af = s.get("auto_follow", True)
-    return InlineKeyboardMarkup([
-        [
-            btn(f"Auto-Follow: {'ON' if af else 'OFF'}", "vc:auto", style="success" if af else "danger"),
-            btn("Leave VC", "vc:leave", style="danger"),
-        ],
-        [
-            btn("Log Channel", "set:log", style="primary"),
-            btn("Add Group Link", "vc:add_g", style="primary"),
-        ],
-        [btn("Back", "nav:main", style="primary")],
-    ])
+def admins_kb(admins):
+    rows = [[btn("Add Admin", "adm:add", style="success")]]
+    for a in admins:
+        nm = (a.get("name") or str(a["user_id"]))[:16]
+        rows.append([
+            btn(f"{nm} ({a['user_id']})", "noop"),
+            btn("Remove", f"adm:del:{a['user_id']}", style="danger"),
+        ])
+    rows.append([btn("Back", "nav:main", style="primary")])
+    return InlineKeyboardMarkup(rows)
