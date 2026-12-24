@@ -1,10 +1,7 @@
 import asyncio
-import os
-import shutil
 import signal
 from pyrogram import Client, filters
-from pyrogram.errors import SessionPasswordNeeded, RPCError
-from config import API_ID, API_HASH, BOT_TOKEN, OWNER_ID, CACHE_DIR, SILENCE_FILE, validate_config
+from config import API_ID, API_HASH, BOT_TOKEN, OWNER_ID, validate_config
 import database as db
 import keyboards as kb
 from vc_engine import VCEngine, ensure_silence_file
@@ -13,8 +10,7 @@ bot = Client("sarkar_vc_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TO
 engine = VCEngine()
 
 STATE = {}
-UI = {"cat_idx": 0, "page": 0}
-PENDING_LOGIN = {}
+UI = {"page": 0, "del_mode": False}
 OWNER_DM = filters.private & filters.user(OWNER_ID)
 
 
@@ -38,78 +34,41 @@ async def _status_text():
         g_name = g["title"] if g else str(s["active_group"])
     return (
         "**Private VC Soundboard**\n\n"
-        f"Player: `{p_name}` ({'In VC' if in_vc else 'Idle'})\n"
-        f"Tracker: `{t_name}`\n"
+        f"VC Account: `{p_name}` ({'In VC' if in_vc else 'Idle'})\n"
+        f"Main Account: `{t_name}`\n"
         f"Active Group: **{g_name}**\n"
-        f"Auto-Follow: `{'ON' if s.get('auto_follow') else 'OFF'}` | Stay: `{'ON' if s.get('stay_mode') else 'OFF'}`"
+        f"Auto-Follow: `{'ON' if s.get('auto_follow') else 'OFF'}`"
     )
 
 
-async def _render_voices(cb_or_msg, edit=True):
-    cats = await db.list_categories()
-    all_cats = ["All"] + cats
-    idx = UI["cat_idx"] if UI["cat_idx"] < len(all_cats) else 0
-    UI["cat_idx"] = idx
-    voices = await db.list_voices(all_cats[idx])
-    pdoc = await db.get_default_player()
-    aid = pdoc["_id"] if pdoc else None
-    is_paused = engine.is_paused.get(aid, False) if aid else False
-    loop_on = bool(engine.loop_vid.get(aid)) if aid else False
-    is_playing = engine.playing.get(aid, False) if aid else False
-    text = f"**My Voices** ({len(voices)} clips) | Filter: `{all_cats[idx]}`"
-    mk = kb.voices_kb(voices, cats, idx, UI["page"], 8, is_paused, loop_on, is_playing)
+async def _render_voices(cb, edit=True):
+    voices = await db.list_voices("All")
+    mode = "Delete mode ON (jis clip par tap karoge delete ho jayegi)" if UI["del_mode"] else "Clip par tap karte hi VC mein play hogi."
+    text = f"**My Voices** ({len(voices)} saved)\n{mode}"
+    mk = kb.voices_kb(voices, UI["page"], 10, delete_mode=UI["del_mode"])
     if edit:
-        await _edit(cb_or_msg, text, mk)
+        await _edit(cb, text, mk)
     else:
-        await cb_or_msg.reply_text(text, reply_markup=mk)
-
-
-async def _render_active_vc(cb):
-    s = await db.get_settings()
-    pdoc = await db.get_default_player()
-    aid = pdoc["_id"] if pdoc else None
-    is_muted = engine.is_muted.get(aid, True) if aid else True
-    g_name = "None"
-    if s.get("active_group"):
-        g = await db.get_group(s["active_group"])
-        g_name = g["title"] if g else str(s["active_group"])
-    p_name = pdoc["label"] if pdoc else "None"
-    text = (
-        "**Active VC Control**\n\n"
-        f"Target Group: **{g_name}**\n"
-        f"Player Account: `{p_name}`\n"
-        f"VC Status: `{'Joined' if (aid and engine.in_vc.get(aid)) else 'Idle'}`"
-    )
-    await _edit(cb, text, kb.active_vc_kb(s, is_muted))
-
-
-async def _cleanup_pending_login():
-    info = PENDING_LOGIN.pop(OWNER_ID, None)
-    if info and info.get("client"):
-        try:
-            await info["client"].disconnect()
-        except Exception:
-            pass
+        await cb.message.reply_text(text, reply_markup=mk)
 
 
 @bot.on_message(OWNER_DM & filters.command(["start", "panel", "menu"]))
 async def cmd_start(_, msg):
     STATE.pop(OWNER_ID, None)
-    await _cleanup_pending_login()
+    UI["del_mode"] = False
     await msg.reply_text(await _status_text(), reply_markup=kb.main_kb())
 
 
 @bot.on_message(OWNER_DM & filters.command("cancel"))
 async def cmd_cancel(_, msg):
     STATE.pop(OWNER_ID, None)
-    await _cleanup_pending_login()
     await msg.reply_text("Cancel ho gaya.", reply_markup=kb.main_kb())
 
 
 @bot.on_callback_query()
 async def on_cb(_, cb):
     if not cb.from_user or cb.from_user.id != OWNER_ID:
-        return  # Strict private silent ignore
+        return
 
     data = cb.data or ""
     if data == "noop":
@@ -118,7 +77,7 @@ async def on_cb(_, cb):
 
     if data == "nav:main":
         STATE.pop(OWNER_ID, None)
-        await _cleanup_pending_login()
+        UI["del_mode"] = False
         await _edit(cb, await _status_text(), kb.main_kb())
     elif data == "nav:voices":
         STATE.pop(OWNER_ID, None)
@@ -129,30 +88,45 @@ async def on_cb(_, cb):
             await cb.answer("Pehle Settings mein Log Channel set karo!", show_alert=True)
             return
         STATE[OWNER_ID] = {"step": "add_voice_file"}
-        await _edit(cb, "Koi bhi voice note, MP3 audio ya comedy clip bhejo.", kb.cancel_kb("nav:voices"))
-    elif data == "nav:vc":
-        await _render_active_vc(cb)
+        await _edit(cb, "Koi bhi voice, comedy clip ya music file bhejo.", kb.cancel_kb("nav:voices"))
     elif data == "nav:acc":
         STATE.pop(OWNER_ID, None)
-        await _cleanup_pending_login()
         accs = await db.list_accounts()
-        await _edit(cb, f"**Accounts** ({len(accs)})\n`[P]` = Player Alt, `[T]` = Tracker Main, `*` = Default", kb.accounts_kb(accs))
+        await _edit(cb, f"**Accounts** ({len(accs)})\n`[VC*]` = Active VC player | `[Main]` = Tracker", kb.accounts_kb(accs))
     elif data == "nav:set":
         s = await db.get_settings()
         log_ch = await db.get_log_channel()
         await _edit(cb, f"**Settings**\nLog Channel: `{log_ch or 'Not Set'}`", kb.settings_kb(s))
 
+    # --- Voices ---
+    elif data == "v:delmode":
+        UI["del_mode"] = not UI["del_mode"]
+        await _render_voices(cb, edit=True)
+    elif data.startswith("v:pg:"):
+        UI["page"] = int(data.split(":")[2])
+        await _render_voices(cb, edit=True)
+    elif data.startswith("v:play:"):
+        vid = data.split(":")[2]
+        v = await db.get_voice(vid)
+        if not v:
+            await cb.answer("Clip nahi mili.", show_alert=True)
+            return
+        await cb.answer(f"Playing: {v['name']}")
+        ok, m = await engine.play_voice(v)
+        if not ok:
+            await cb.message.reply_text(m)
+    elif data.startswith("v:del:"):
+        vid = data.split(":")[2]
+        await db.delete_voice(vid)
+        await cb.answer("Deleted!")
+        await _render_voices(cb, edit=True)
+
     # --- Accounts ---
-    elif data == "acc:add":
-        await _edit(cb, "Account ka type select karo:\n• **Player:** VC join karke audio bajayega.\n• **Tracker:** Read-only (aapka main account) jo sirf VC join detect karega.", kb.add_account_type_kb())
-    elif data in ("acc:add_pl_str", "acc:add_tr_str"):
-        role = "player" if "pl" in data else "tracker"
+    elif data in ("acc:add_pl", "acc:add_tr"):
+        role = "player" if data == "acc:add_pl" else "tracker"
+        lbl = "VC Account" if role == "player" else "Main Account"
         STATE[OWNER_ID] = {"step": "acc_str", "role": role}
-        await _edit(cb, f"**{role.title()}** account ka String Session paste karo.\n(Save hote hi message auto-delete ho jayega.)", kb.cancel_kb("nav:acc"))
-    elif data in ("acc:add_pl_ph", "acc:add_tr_ph"):
-        role = "player" if "pl" in data else "tracker"
-        STATE[OWNER_ID] = {"step": "acc_phone", "role": role}
-        await _edit(cb, f"**{role.title()}** account ka phone number country code ke sath bhejo (jaise `+919876543210`).", kb.cancel_kb("nav:acc"))
+        await _edit(cb, f"**{lbl}** ka String Session paste karo.\n(Save hote hi message delete ho jayega.)", kb.cancel_kb("nav:acc"))
     elif data.startswith("acc:v:"):
         aid = data.split(":")[2]
         acc = await db.get_account(aid)
@@ -161,46 +135,19 @@ async def on_cb(_, cb):
             return
         online = aid in engine.clients
         in_vc = engine.in_vc.get(aid, False)
-        txt = (
-            f"**{acc['label']}**\n"
-            f"Role: `{acc['role']}` | Default: `{acc.get('is_default', False)}`\n"
-            f"Status: `{'Online' if online else 'Offline'}` | VC: `{'Joined' if in_vc else 'Idle'}`"
+        role_txt = "VC Account" if acc["role"] == "player" else "Main Account"
+        await _edit(
+            cb,
+            f"**{acc['label']}**\nType: `{role_txt}` | Status: `{'Online' if online else 'Offline'}` | VC: `{'Joined' if in_vc else 'Idle'}`",
+            kb.account_detail_kb(acc),
         )
-        await _edit(cb, txt, kb.account_detail_kb(acc))
     elif data.startswith("acc:def:"):
         aid = data.split(":")[2]
         await db.set_default_player(aid)
-        await cb.answer("Default player set!")
+        await cb.answer("Default VC Account set!")
         acc = await db.get_account(aid)
         if acc:
-            await _edit(cb, f"**{acc['label']}** ab Default Player hai.", kb.account_detail_kb(acc))
-    elif data.startswith("acc:stat:"):
-        aid = data.split(":")[2]
-        cl = engine.clients.get(aid)
-        if not cl:
-            await cb.answer("Offline hai!", show_alert=True)
-            return
-        try:
-            me = await cl.get_me()
-            await cb.answer(f"Online: {me.first_name} ({me.id})", show_alert=True)
-        except Exception as e:
-            await cb.answer(f"Error: {e}", show_alert=True)
-    elif data.startswith("acc:join:"):
-        aid = data.split(":")[2]
-        s = await db.get_settings()
-        cid = s.get("active_group")
-        if not cid:
-            cid, _ = await engine.find_owner_vc()
-        if not cid:
-            await cb.answer("Active VC nahi mili! Pehle group select karo.", show_alert=True)
-            return
-        await cb.answer("Joining silently...")
-        ok, m = await engine.join_vc_silent(aid, cid)
-        await cb.message.reply_text(m, reply_markup=kb.quick_vc_kb())
-    elif data.startswith("acc:leave:"):
-        aid = data.split(":")[2]
-        _, m = await engine.leave_vc(aid)
-        await cb.answer(m, show_alert=True)
+            await _edit(cb, f"**{acc['label']}** ab active VC Account hai.", kb.account_detail_kb(acc))
     elif data.startswith("acc:del:"):
         aid = data.split(":")[2]
         await _edit(cb, "Pakka is session ko delete karna hai?", kb.account_del_confirm_kb(aid))
@@ -212,188 +159,47 @@ async def on_cb(_, cb):
         accs = await db.list_accounts()
         await _edit(cb, f"**Accounts** ({len(accs)})", kb.accounts_kb(accs))
 
-    # --- Voices ---
-    elif data.startswith("v:f:"):
-        UI["cat_idx"] = int(data.split(":")[2])
-        UI["page"] = 0
-        await _render_voices(cb, edit=True)
-    elif data.startswith("v:pg:"):
-        UI["page"] = int(data.split(":")[2])
-        await _render_voices(cb, edit=True)
-    elif data.startswith("v:tap:"):
-        vid = data.split(":")[2]
-        v = await db.get_voice(vid)
-        if not v:
-            await cb.answer("Clip nahi mili.", show_alert=True)
-            return
-        s = await db.get_settings()
-        if s.get("one_tap", True):
-            await cb.answer("Playing...")
-            ok, m = await engine.play_voice(v)
-            if not ok:
-                await cb.message.reply_text(m)
-        else:
-            await _edit(cb, f"**{v['name']}**\nCategory: `{v['category']}`", kb.voice_action_kb(vid))
-    elif data.startswith("v:play:"):
-        vid = data.split(":")[2]
-        v = await db.get_voice(vid)
-        if not v:
-            await cb.answer("Clip nahi mili.", show_alert=True)
-            return
-        await cb.answer("Playing...")
-        ok, m = await engine.play_voice(v)
-        await cb.message.reply_text(m, reply_markup=kb.quick_vc_kb())
-    elif data.startswith("v:ren:"):
-        vid = data.split(":")[2]
-        STATE[OWNER_ID] = {"step": "rename_voice", "vid": vid}
-        await _edit(cb, "Is clip ka naya naam bhejo:", kb.cancel_kb("nav:voices"))
-    elif data.startswith("v:del:"):
-        vid = data.split(":")[2]
-        await db.delete_voice(vid)
-        await cb.answer("Deleted!")
-        await _render_voices(cb, edit=True)
-    elif data == "v:newcat":
-        prev = STATE.get(OWNER_ID, {})
-        STATE[OWNER_ID] = {"step": "add_cat", "pending_voice": prev.get("pending_voice")}
-        await _edit(cb, "Nayi category ka naam bhejo:", kb.cancel_kb("nav:voices"))
-    elif data.startswith("v:nc:"):
-        idx = int(data.split(":")[2])
-        st = STATE.get(OWNER_ID, {})
-        pv = st.get("pending_voice")
-        if not pv:
-            await cb.answer("Session expire, clip dobara bhejo.", show_alert=True)
-            return
-        cats = await db.list_categories()
-        cat = cats[idx] if idx < len(cats) else "Other"
-        v = await db.add_voice(pv["name"], cat, pv["log_msg_id"], pv["file_id"], pv["ext"])
-        STATE.pop(OWNER_ID, None)
-        await _edit(cb, f"Saved: **{v['name']}** (`{cat}`)", kb.voice_saved_kb(v["_id"]))
-
-    # --- Active VC & Playback Controls ---
+    # --- VC & Settings ---
     elif data == "vc:follow":
         await cb.answer("VC dhoondh rahe hain...")
         pdoc = await db.get_default_player()
         if not pdoc:
-            await cb.message.reply_text("Pehle Accounts mein ek Player account add karo.")
+            await cb.message.reply_text("Pehle Accounts mein VC Account add karo.")
             return
         cid, title = await engine.find_owner_vc()
         if not cid:
-            await cb.message.reply_text("Aap kisi saved group ki VC mein nahi mile. Active VC se group add karo ya Tracker main session jodo.")
+            await cb.message.reply_text("Aap kisi group ki VC mein nahi mile. Group ki VC join karke dobara dabao (ya Settings -> Add Group Link se link add karo).")
             return
         ok, m = await engine.join_vc_silent(pdoc["_id"], cid)
         if ok:
             await db.update_settings(active_group=cid)
             await cb.message.reply_text(f"`{pdoc['label']}` silently **{title}** ki VC mein aa gaya hai.", reply_markup=kb.quick_vc_kb())
         else:
-            await cb.message.reply_text(m)
-    elif data == "vc:stop_all":
-        await engine.stop_all()
-        await cb.answer("Sab audio stop!", show_alert=True)
+            await cb.message.reply_text(f"**Group:** {title}\n{m}")
     elif data == "vc:stop":
         pdoc = await db.get_default_player()
         if pdoc:
             _, m = await engine.stop_audio(pdoc["_id"])
             await cb.answer(m, show_alert=True)
         else:
-            await cb.answer("No player.")
-    elif data == "vc:pause":
-        pdoc = await db.get_default_player()
-        if pdoc:
-            _, m = await engine.toggle_pause(pdoc["_id"])
-            await cb.answer(m)
-            await _render_voices(cb, edit=True)
-    elif data == "vc:loop":
-        pdoc = await db.get_default_player()
-        if pdoc:
-            aid = pdoc["_id"]
-            if engine.loop_vid.get(aid):
-                engine.loop_vid[aid] = None
-                await cb.answer("Loop OFF")
-            elif engine.current_vid.get(aid):
-                engine.loop_vid[aid] = engine.current_vid[aid]
-                await cb.answer("Loop ON")
-            else:
-                await cb.answer("Koi audio active nahi hai.")
-            await _render_voices(cb, edit=True)
-    elif data == "vc:mute":
-        pdoc = await db.get_default_player()
-        if pdoc:
-            _, m = await engine.toggle_mute(pdoc["_id"])
-            await cb.answer(m)
-            await _render_active_vc(cb)
+            await cb.answer("Koi VC Account nahi hai.", show_alert=True)
     elif data == "vc:leave":
         pdoc = await db.get_default_player()
         if pdoc:
             _, m = await engine.leave_vc(pdoc["_id"])
             await cb.answer(m, show_alert=True)
-            await _render_active_vc(cb)
-    elif data == "vc:stay":
-        s = await db.get_settings()
-        await db.update_settings(stay_mode=not s.get("stay_mode", True))
-        await _render_active_vc(cb)
+        else:
+            await cb.answer("Koi VC Account nahi hai.", show_alert=True)
     elif data == "vc:auto":
         s = await db.get_settings()
         await db.update_settings(auto_follow=not s.get("auto_follow", True))
-        await _render_active_vc(cb)
-    elif data == "vc:groups":
-        s = await db.get_settings()
-        groups = await db.list_groups()
-        await _edit(cb, f"**Saved Groups** ({len(groups)})", kb.groups_kb(groups, s.get("active_group")))
+        await _edit(cb, f"**Settings**\nLog Channel: `{await db.get_log_channel() or 'Not Set'}`", kb.settings_kb(await db.get_settings()))
     elif data == "vc:add_g":
         STATE[OWNER_ID] = {"step": "add_group"}
-        await _edit(cb, "Group ka `@username`, `t.me/...` link, ya `-100...` chat ID bhejo:", kb.cancel_kb("nav:vc"))
-    elif data.startswith("vc:sg:"):
-        cid = int(data.split(":")[2])
-        await db.update_settings(active_group=cid)
-        await cb.answer("Target group selected!")
-        await _render_active_vc(cb)
-    elif data.startswith("vc:dg:"):
-        cid = int(data.split(":")[2])
-        await db.delete_group(cid)
-        await cb.answer("Group removed!")
-        s = await db.get_settings()
-        groups = await db.list_groups()
-        await _edit(cb, f"**Saved Groups** ({len(groups)})", kb.groups_kb(groups, s.get("active_group")))
-    elif data == "vc:players":
-        players = await db.list_accounts("player")
-        s = await db.get_settings()
-        await _edit(cb, "**Select Player Account**", kb.pick_player_kb(players, s.get("active_player")))
-    elif data.startswith("vc:sp:"):
-        aid = data.split(":")[2]
-        await db.set_default_player(aid)
-        await cb.answer("Active player updated!")
-        await _render_active_vc(cb)
-
-    # --- Settings ---
-    elif data == "set:onetap":
-        s = await db.get_settings()
-        await db.update_settings(one_tap=not s.get("one_tap", True))
-        await _edit(cb, "**Settings**", kb.settings_kb(await db.get_settings()))
-    elif data == "set:auto":
-        s = await db.get_settings()
-        await db.update_settings(auto_follow=not s.get("auto_follow", True))
-        await _edit(cb, "**Settings**", kb.settings_kb(await db.get_settings()))
-    elif data == "set:int":
-        s = await db.get_settings()
-        await db.update_settings(interrupt=not s.get("interrupt", True))
-        await _edit(cb, "**Settings**", kb.settings_kb(await db.get_settings()))
-    elif data == "set:vol":
-        s = await db.get_settings()
-        nxt = {100: 150, 150: 200, 200: 100}.get(s.get("volume", 100), 100)
-        await db.update_settings(volume=nxt)
-        await _edit(cb, "**Settings**", kb.settings_kb(await db.get_settings()))
+        await _edit(cb, "Group ka `@username`, `t.me/...` invite link, ya `-100...` chat ID bhejo:", kb.cancel_kb("nav:set"))
     elif data == "set:log":
         STATE[OWNER_ID] = {"step": "set_log_ch"}
         await _edit(cb, "Apne Private Log Channel ki ID (`-100...`) bhejo ya wahan se koi message forward karo.\n(Bot ko us channel mein admin rakhna.)", kb.cancel_kb("nav:set"))
-    elif data == "set:clear":
-        for f in os.listdir(CACHE_DIR):
-            fp = os.path.join(CACHE_DIR, f)
-            if fp != SILENCE_FILE and os.path.isfile(fp):
-                try:
-                    os.remove(fp)
-                except Exception:
-                    pass
-        await cb.answer("Audio cache clear ho gaya!", show_alert=True)
 
     try:
         await cb.answer()
@@ -404,11 +210,11 @@ async def on_cb(_, cb):
 @bot.on_message(OWNER_DM & (filters.voice | filters.audio | filters.document | filters.video_note))
 async def on_media(_, msg):
     st = STATE.get(OWNER_ID, {})
-    if st.get("step") in ("acc_str", "acc_phone", "acc_otp", "acc_2fa", "set_log_ch"):
+    if st.get("step") in ("acc_str", "set_log_ch"):
         return
     log_ch = await db.get_log_channel()
     if not log_ch:
-        await msg.reply_text("Pehle Settings mein Private Log Channel set karo.", reply_markup=kb.main_kb())
+        await msg.reply_text("Pehle Settings mein Log Channel set karo.", reply_markup=kb.main_kb())
         return
     media = msg.voice or msg.audio or msg.video_note or msg.document
     if msg.document and not (msg.document.mime_type or "").startswith(("audio/", "video/")):
@@ -429,7 +235,7 @@ async def on_media(_, msg):
         "step": "add_voice_name",
         "pending_voice": {"log_msg_id": saved_msg.id, "file_id": media.file_id, "ext": ext},
     }
-    await msg.reply_text("Audio mil gayi! Ab is clip ka **naam** likhkar bhejo (jaise `Comedy 1`):", reply_markup=kb.cancel_kb("nav:voices"))
+    await msg.reply_text("Audio mil gayi! Ab iska **naam** likhkar bhejo (direct save ho jayegi):", reply_markup=kb.cancel_kb("nav:voices"))
 
 
 @bot.on_message(OWNER_DM & ~filters.command(["start", "panel", "menu", "cancel"]))
@@ -456,35 +262,14 @@ async def on_text(_, msg):
     elif step == "add_voice_name":
         if not text:
             return
-        st["pending_voice"]["name"] = text
-        STATE[OWNER_ID] = {"step": "pick_cat", "pending_voice": st["pending_voice"]}
-        cats = await db.list_categories()
-        await msg.reply_text(f"Clip name: **{text}**\nAb category select karo:", reply_markup=kb.voice_category_kb(cats))
-
-    elif step == "rename_voice":
-        if not text:
-            return
-        await db.rename_voice(st["vid"], text)
+        pv = st["pending_voice"]
+        v = await db.add_voice(text, "Voice", pv["log_msg_id"], pv["file_id"], pv["ext"])
         STATE.pop(OWNER_ID, None)
-        await msg.reply_text(f"Renamed to **{text}**", reply_markup=kb.main_kb())
-
-    elif step == "add_cat":
-        if not text:
-            return
-        await db.add_category(text)
-        pv = st.get("pending_voice")
-        if pv:
-            STATE[OWNER_ID] = {"step": "pick_cat", "pending_voice": pv}
-            cats = await db.list_categories()
-            await msg.reply_text(f"Category `{text}` add ho gayi. Select karo:", reply_markup=kb.voice_category_kb(cats))
-        else:
-            STATE.pop(OWNER_ID, None)
-            await msg.reply_text(f"Category `{text}` add ho gayi.", reply_markup=kb.main_kb())
+        await msg.reply_text(f"Saved: **{v['name']}**", reply_markup=kb.voice_saved_kb(v["_id"]))
 
     elif step == "add_group":
         if not text:
             return
-        target = text
         invite = text if ("t.me/" in text or text.startswith("@")) else ""
         resolved_cl = None
         tdoc = await db.get_tracker()
@@ -502,23 +287,23 @@ async def on_text(_, msg):
                     chat = await resolved_cl.get_chat(cid)
                 else:
                     try:
-                        chat = await resolved_cl.get_chat(target)
+                        chat = await resolved_cl.get_chat(text)
                     except Exception:
-                        chat = await resolved_cl.join_chat(target)
+                        chat = await resolved_cl.join_chat(text)
                 cid = chat.id
                 title = chat.title or str(cid)
                 if getattr(chat, "username", None) and not invite:
                     invite = f"https://t.me/{chat.username}"
             if not cid:
-                await msg.reply_text("Group resolve nahi hua. Pehle ek account add karo ya `-100...` ID do.")
+                await msg.reply_text("Group resolve nahi hua. Valid link ya `-100...` ID bhejo.")
                 return
             await db.add_group(cid, title, invite)
             await db.update_settings(active_group=cid)
             engine._register_chat_id(cid)
             STATE.pop(OWNER_ID, None)
-            await msg.reply_text(f"Group saved & active: **{title}** (`{cid}`)", reply_markup=kb.main_kb())
+            await msg.reply_text(f"Group saved: **{title}** (`{cid}`)", reply_markup=kb.main_kb())
         except Exception as e:
-            await msg.reply_text(f"Group error: {e}")
+            await msg.reply_text(f"Group error: {type(e).__name__}: {e}")
 
     elif step == "acc_str":
         role = st["role"]
@@ -538,82 +323,13 @@ async def on_text(_, msg):
             acc = await db.add_account(me.first_name or "Account", role, text, me.id, me.username or "")
             await engine.start_account(acc)
             STATE.pop(OWNER_ID, None)
-            await wait.edit_text(f"**{acc['label']}** (`{role}`) add aur online ho gaya!", reply_markup=kb.main_kb())
+            await wait.edit_text(f"**{acc['label']}** save aur online ho gaya!", reply_markup=kb.main_kb())
         except Exception as e:
             try:
                 await tmp.stop()
             except Exception:
                 pass
-            await wait.edit_text(f"Session error: {e}", reply_markup=kb.cancel_kb("nav:acc"))
-
-    elif step == "acc_phone":
-        role = st["role"]
-        phone = text.replace(" ", "")
-        tmp = Client("tmp_login", api_id=API_ID, api_hash=API_HASH, in_memory=True)
-        try:
-            await tmp.connect()
-            sent = await tmp.send_code(phone)
-            PENDING_LOGIN[OWNER_ID] = {"client": tmp, "phone": phone, "hash": sent.phone_code_hash, "role": role}
-            STATE[OWNER_ID] = {"step": "acc_otp"}
-            await msg.reply_text("OTP bhejo (spaces ke sath bhi likh sakte ho, jaise `1 2 3 4 5`).", reply_markup=kb.cancel_kb("nav:acc"))
-        except Exception as e:
-            await tmp.disconnect()
-            await msg.reply_text(f"Phone error: {e}", reply_markup=kb.cancel_kb("nav:acc"))
-
-    elif step == "acc_otp":
-        try:
-            await msg.delete()
-        except Exception:
-            pass
-        code = "".join(ch for ch in text if ch.isdigit())
-        info = PENDING_LOGIN.get(OWNER_ID)
-        if not info:
-            STATE.pop(OWNER_ID, None)
-            await msg.reply_text("Login session expire, dobara try karo.")
-            return
-        tmp = info["client"]
-        try:
-            await tmp.sign_in(info["phone"], info["hash"], code)
-            s_str = await tmp.export_session_string()
-            me = await tmp.get_me()
-            await tmp.disconnect()
-            PENDING_LOGIN.pop(OWNER_ID, None)
-            acc = await db.add_account(me.first_name or "Account", info["role"], s_str, me.id, me.username or "", phone_hint=info["phone"][-4:])
-            await engine.start_account(acc)
-            STATE.pop(OWNER_ID, None)
-            await msg.reply_text(f"**{acc['label']}** (`{info['role']}`) login aur online ho gaya!", reply_markup=kb.main_kb())
-        except SessionPasswordNeeded:
-            STATE[OWNER_ID] = {"step": "acc_2fa"}
-            await msg.reply_text("2FA password bhejo (read hote hi message delete ho jayega):", reply_markup=kb.cancel_kb("nav:acc"))
-        except Exception as e:
-            await _cleanup_pending_login()
-            STATE.pop(OWNER_ID, None)
-            await msg.reply_text(f"OTP error: {e}", reply_markup=kb.main_kb())
-
-    elif step == "acc_2fa":
-        try:
-            await msg.delete()
-        except Exception:
-            pass
-        info = PENDING_LOGIN.get(OWNER_ID)
-        if not info:
-            STATE.pop(OWNER_ID, None)
-            return
-        tmp = info["client"]
-        try:
-            await tmp.check_password(text)
-            s_str = await tmp.export_session_string()
-            me = await tmp.get_me()
-            await tmp.disconnect()
-            PENDING_LOGIN.pop(OWNER_ID, None)
-            acc = await db.add_account(me.first_name or "Account", info["role"], s_str, me.id, me.username or "", phone_hint=info["phone"][-4:])
-            await engine.start_account(acc)
-            STATE.pop(OWNER_ID, None)
-            await msg.reply_text(f"**{acc['label']}** (`{info['role']}`) login aur online ho gaya!", reply_markup=kb.main_kb())
-        except Exception as e:
-            await _cleanup_pending_login()
-            STATE.pop(OWNER_ID, None)
-            await msg.reply_text(f"2FA error: {e}", reply_markup=kb.main_kb())
+            await wait.edit_text(f"Session error: {type(e).__name__}: {e}", reply_markup=kb.cancel_kb("nav:acc"))
 
 
 async def main():
