@@ -76,21 +76,16 @@ def cancel_kb(back_data="nav:main"):
 
 def player_kb(vid, pos=0, dur=0, loop_on=False):
     bar = make_progress_bar(pos, dur, width=10)
-    loop_lbl = "↻•" if loop_on else "↻"
+    loop_lbl = "↻ Loop: ON" if loop_on else "↻ Loop: OFF"
+    loop_st = "success" if loop_on else "danger"
     return InlineKeyboardMarkup([
         [btn(bar, f"p:bar:{vid}", style="danger")],
         [
-            btn("▷", f"p:play:{vid}", style="danger"),
-            btn("II", f"p:pause:{vid}", style="danger"),
-            btn(loop_lbl, f"p:loop:{vid}", style="primary"),
-            btn("►►|", f"p:next:{vid}", style="success"),
-            btn("□", f"p:stop:{vid}", style="success"),
+            btn("▷ Play", f"p:play:{vid}", style="success"),
+            btn("■ Stop", f"p:stop:{vid}", style="danger"),
         ],
-        [
-            btn("« -20", f"p:seek:{vid}:-20", style="primary"),
-            btn("20+ »", f"p:seek:{vid}:20", style="success"),
-        ],
-        [btn("Back", "nav:voices", style="primary")],
+        [btn(loop_lbl, f"p:loop:{vid}", style=loop_st)],
+        [btn("← Back", "nav:voices", style="primary")],
     ])
 
 
