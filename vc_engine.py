@@ -46,6 +46,42 @@ _fix_ld_library_path()
 import database as db
 
 
+def _diag_ffmpeg():
+    lines = []
+    for tool in ("ffmpeg", "ffprobe"):
+        path = shutil.which(tool)
+        if not path:
+            lines.append(f"{tool}: NOT FOUND")
+            continue
+        try:
+            r = subprocess.run([tool, "-version"], capture_output=True, text=True, check=False)
+            if r.returncode != 0:
+                err = (r.stderr or r.stdout or "").strip().splitlines()
+                lines.append(f"{tool} BROKEN: {' | '.join(err[-2:])}")
+            else:
+                ver = (r.stdout or "").splitlines()[0] if r.stdout else "OK"
+                lines.append(f"{tool}: OK ({ver[:45]})")
+        except Exception as exc:
+            lines.append(f"{tool} ERR: {type(exc).__name__}: {exc}")
+    return lines
+
+
+def _ffmpeg_ok_or_error():
+    diag = _diag_ffmpeg()
+    bad = [x for x in diag if "NOT FOUND" in x or "BROKEN" in x or "ERR:" in x]
+    if bad:
+        return False, "FFmpeg issue:\n" + "\n".join(bad)
+    return True, ""
+
+
+def _short_tb(e: Exception) -> str:
+    tb = traceback.format_exc().replace("`", "'").strip()
+    if len(tb) > 700:
+        tb = tb[-700:]
+    diag = " | ".join(_diag_ffmpeg())
+    return f"{type(e).__name__}: {str(e).strip() or '(no msg)'}\n{diag}\n```\n{tb}\n```"
+
+
 def _fmt_err(e: Exception) -> str:
     msg = str(e).strip()
     return f"{type(e).__name__}: {msg}" if msg else f"{type(e).__name__} (details Heroku logs mein dekho)"
@@ -408,11 +444,14 @@ class VCEngine:
                 except Exception:
                     pass
 
+            ok_ff, ff_err = _ffmpeg_ok_or_error()
+            if not ok_ff:
+                return False, ff_err
             try:
                 await self._call_play(call, chat_id, SILENCE_FILE, already_in=False)
             except Exception as e:
                 traceback.print_exc()
-                return False, f"Join error: {_fmt_err(e)}"
+                return False, f"Join error: {_short_tb(e)}"
 
             self.current_chat[aid] = chat_id
             self.in_vc[aid] = True
@@ -477,12 +516,15 @@ class VCEngine:
 
         call = self.calls[aid]
         already_in = bool(self.in_vc.get(aid) and self.current_chat.get(aid) == chat_id)
+        ok_ff, ff_err = _ffmpeg_ok_or_error()
+        if not ok_ff:
+            return False, ff_err
         try:
             await self._call_play(call, chat_id, path, already_in=already_in)
         except Exception as e:
             self.playing[aid] = False
             traceback.print_exc()
-            return False, f"Play error: {_fmt_err(e)}"
+            return False, f"Play error: {_short_tb(e)}"
 
         self.playing[aid] = True
         self.current_chat[aid] = chat_id
