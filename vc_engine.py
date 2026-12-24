@@ -15,7 +15,34 @@ except Exception:
     from pytgcalls.types import MediaStream, StreamEnded
     AudioQuality = None
 
-from config import API_ID, API_HASH, OWNER_ID, CACHE_DIR, SILENCE_FILE
+import wave
+from config import API_ID, API_HASH, OWNER_ID, CACHE_DIR
+
+SILENCE_FILE = os.path.join(CACHE_DIR, "silence.wav")
+
+
+def _fix_ld_library_path():
+    extra = []
+    for base in ("/app/.apt", "/usr/lib/x86_64-linux-gnu/pulseaudio"):
+        if not os.path.isdir(base):
+            continue
+        if base.endswith("pulseaudio"):
+            extra.append(base)
+            continue
+        for root, _dirs, files in os.walk(base):
+            if "pulseaudio" in root or any(fn.startswith("libpulsecommon") for fn in files):
+                extra.append(root)
+    if extra:
+        cur = os.environ.get("LD_LIBRARY_PATH", "")
+        parts = [p for p in cur.split(":") if p]
+        for p in extra:
+            if p not in parts:
+                parts.insert(0, p)
+        os.environ["LD_LIBRARY_PATH"] = ":".join(parts)
+        print(f"[LD_LIBRARY_PATH] added: {extra}")
+
+
+_fix_ld_library_path()
 import database as db
 
 
@@ -25,24 +52,24 @@ def _fmt_err(e: Exception) -> str:
 
 
 def ensure_silence_file():
-    if os.path.exists(SILENCE_FILE) and os.path.getsize(SILENCE_FILE) > 500:
-        return
-    if not shutil.which("ffmpeg"):
-        raise RuntimeError("ffmpeg installed nahi hai (Heroku Buildpacks mein heroku-community/apt check karo).")
-    res = subprocess.run(
-        [
-            "ffmpeg", "-y", "-f", "lavfi",
-            "-i", "anullsrc=r=48000:cl=stereo",
-            "-t", "3", "-ac", "2", "-codec:a", "libmp3lame", "-b:a", "64k",
-            SILENCE_FILE,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if res.returncode != 0 or not os.path.exists(SILENCE_FILE) or os.path.getsize(SILENCE_FILE) <= 500:
-        err = (res.stderr or "").strip()[-200:]
-        raise RuntimeError(f"silence.mp3 nahi ban paya: {err}")
+    if not os.path.exists(SILENCE_FILE) or os.path.getsize(SILENCE_FILE) <= 1000:
+        os.makedirs(os.path.dirname(SILENCE_FILE) or ".", exist_ok=True)
+        frames = b"\x00" * (48000 * 2 * 2 * 3)
+        with wave.open(SILENCE_FILE, "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(48000)
+            wf.writeframes(frames)
+    if not getattr(ensure_silence_file, "_checked", False):
+        ensure_silence_file._checked = True
+        if shutil.which("ffmpeg"):
+            r = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True, check=False)
+            if r.returncode == 0:
+                print("[ffmpeg OK]", (r.stdout or "").splitlines()[0])
+            else:
+                print("[ffmpeg WARN]", (r.stderr or "").strip()[-200:])
+        else:
+            print("[ffmpeg WARN] ffmpeg binary not found on PATH")
 
 
 def make_audio_stream(path: str):
