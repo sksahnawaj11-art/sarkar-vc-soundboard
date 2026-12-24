@@ -1,6 +1,7 @@
 import asyncio
 import signal
 from pyrogram import Client, filters
+from pyrogram.errors import FloodWait, MessageNotModified
 from config import API_ID, API_HASH, BOT_TOKEN, OWNER_ID, validate_config
 import database as db
 import keyboards as kb
@@ -11,6 +12,8 @@ engine = VCEngine()
 
 STATE = {}
 UI = {}
+LIVE_MSG = {}
+LIVE_TASKS = {}
 
 
 async def _is_allowed_filter(_, __, msg):
@@ -26,11 +29,101 @@ def _ui(uid: int):
     return UI[uid]
 
 
+async def _toast(cb, text: str):
+    try:
+        await cb.answer(str(text)[:180], show_alert=False)
+    except Exception:
+        pass
+
+
 async def _edit(cb, text, markup=None):
     try:
         await cb.message.edit_text(text, reply_markup=markup)
+    except MessageNotModified:
+        pass
     except Exception:
         await cb.message.reply_text(text, reply_markup=markup)
+
+
+def _stop_live(uid: int):
+    LIVE_MSG.pop(uid, None)
+    t = LIVE_TASKS.pop(uid, None)
+    if t and not t.done():
+        t.cancel()
+
+
+async def _build_player_view(uid: int, vdoc, status_override: str = None):
+    pdoc = await db.get_default_player(uid)
+    aid = pdoc["_id"] if pdoc else None
+    snap = await engine.get_player_snapshot(uid, aid, vdoc)
+    st = status_override or snap["status"]
+    pos = snap["pos"]
+    dur = snap["dur"]
+    dur_txt = f"{kb.fmt_time(dur)} ({int(dur)}s)" if dur > 0 else "--:--"
+    text = (
+        f"**{vdoc['name']}**\n"
+        f"Status: `{st}`\n"
+        f"Time: `{kb.fmt_time(pos)} ({int(pos)}s)` / `{dur_txt}`\n"
+        f"Loop: `{'ON' if snap['loop'] else 'OFF'}`"
+    )
+    mk = kb.player_kb(vdoc["_id"], pos, dur, snap["loop"])
+    return text, mk, snap
+
+
+async def _refresh_live_once(uid: int):
+    info = LIVE_MSG.get(uid)
+    if not info:
+        return False
+    vdoc = await db.get_voice(uid, info["vid"])
+    if not vdoc:
+        _stop_live(uid)
+        return False
+    text, mk, snap = await _build_player_view(uid, vdoc)
+    sig = (text, int(snap["pos"]), int(snap["dur"]), snap["loop"])
+    if info.get("sig") == sig:
+        return bool(snap["playing"] and not snap["paused"])
+    try:
+        await bot.edit_message_text(info["chat_id"], info["msg_id"], text, reply_markup=mk)
+        info["sig"] = sig
+    except MessageNotModified:
+        info["sig"] = sig
+    except FloodWait as fw:
+        await asyncio.sleep(min(fw.value + 1, 15))
+    except Exception:
+        _stop_live(uid)
+        return False
+    return bool(snap["playing"] and not snap["paused"])
+
+
+async def _live_loop(uid: int, chat_id: int, msg_id: int):
+    try:
+        while True:
+            await asyncio.sleep(3)
+            cur = LIVE_MSG.get(uid)
+            if not cur or cur["chat_id"] != chat_id or cur["msg_id"] != msg_id:
+                break
+            keep = await _refresh_live_once(uid)
+            if not keep:
+                break
+    except asyncio.CancelledError:
+        pass
+
+
+def _start_live(uid: int, chat_id: int, msg_id: int, vid: str):
+    old = LIVE_TASKS.pop(uid, None)
+    if old and not old.done():
+        old.cancel()
+    LIVE_MSG[uid] = {"chat_id": chat_id, "msg_id": msg_id, "vid": vid, "sig": None}
+    LIVE_TASKS[uid] = asyncio.create_task(_live_loop(uid, chat_id, msg_id))
+
+
+async def _show_player(cb, uid: int, vdoc, status_override: str = None, keep_live: bool = False):
+    text, mk, snap = await _build_player_view(uid, vdoc, status_override=status_override)
+    await _edit(cb, text, mk)
+    if keep_live or (snap["playing"] and not snap["paused"]):
+        _start_live(uid, cb.message.chat.id, cb.message.id, vdoc["_id"])
+    else:
+        _stop_live(uid)
 
 
 async def _status_text(uid: int):
@@ -57,30 +150,21 @@ async def _status_text(uid: int):
 
 
 async def _render_main(cb, uid: int):
+    _stop_live(uid)
     s = await db.get_settings(uid)
     await _edit(cb, await _status_text(uid), kb.main_kb(s, is_owner=(uid == int(OWNER_ID))))
 
 
-async def _toast(cb, text: str):
-    try:
-        await cb.answer(str(text)[:180], show_alert=False)
-    except Exception:
-        pass
-
-
 async def _render_voices(cb, uid: int):
+    _stop_live(uid)
     u = _ui(uid)
     voices = await db.list_voices(uid)
     mode = (
         "Delete mode ON (jis clip par tap karoge delete ho jayegi)."
         if u["del_mode"]
-        else "Clip ke naam par tap karo — andar Play aur Stop button milega."
+        else "Clip ke naam par tap karo — live player khulega."
     )
     await _edit(cb, f"**Play Voice** ({len(voices)} saved)\n{mode}", kb.voices_kb(voices, u["page"], 10, u["del_mode"]))
-
-
-async def _render_voice_ctrl(cb, uid: int, v, status: str = "Ready"):
-    await _edit(cb, f"**{v['name']}**\nStatus: {status}", kb.voice_ctrl_kb(v["_id"]))
 
 
 async def _render_add_account(cb):
@@ -109,6 +193,7 @@ async def _render_admins(cb):
 @bot.on_message(ALLOWED_DM & filters.command(["start", "panel", "menu"]))
 async def cmd_start(_, msg):
     uid = msg.from_user.id
+    _stop_live(uid)
     STATE.pop(uid, None)
     _ui(uid)["del_mode"] = False
     s = await db.get_settings(uid)
@@ -118,6 +203,7 @@ async def cmd_start(_, msg):
 @bot.on_message(ALLOWED_DM & filters.command("cancel"))
 async def cmd_cancel(_, msg):
     uid = msg.from_user.id
+    _stop_live(uid)
     STATE.pop(uid, None)
     s = await db.get_settings(uid)
     await msg.reply_text("Cancel ho gaya.", reply_markup=kb.main_kb(s, is_owner=(uid == int(OWNER_ID))))
@@ -126,7 +212,7 @@ async def cmd_cancel(_, msg):
 @bot.on_callback_query()
 async def on_cb(_, cb):
     if not cb.from_user or not db.is_allowed_cached(cb.from_user.id):
-        return  # Strict private silent ignore
+        return
 
     uid = cb.from_user.id
     is_owner = (uid == int(OWNER_ID))
@@ -143,16 +229,19 @@ async def on_cb(_, cb):
         STATE.pop(uid, None)
         await _render_voices(cb, uid)
     elif data == "nav:add_v":
+        _stop_live(uid)
         log_ch = await db.get_storage_log_channel(uid)
         if not log_ch:
-            await cb.answer("Pehle Log Channel set karo!", show_alert=False)
+            await _toast(cb, "Pehle Log Channel set karo!")
             return
         STATE[uid] = {"step": "add_voice_file"}
         await _edit(cb, "Koi bhi voice, comedy clip ya music file bhejo.", kb.cancel_kb("nav:voices"))
     elif data == "nav:add_acc":
+        _stop_live(uid)
         STATE.pop(uid, None)
         await _render_add_account(cb)
     elif data == "nav:acc":
+        _stop_live(uid)
         STATE.pop(uid, None)
         accs = await db.list_accounts(uid)
         await _edit(
@@ -165,6 +254,7 @@ async def on_cb(_, cb):
     elif data == "nav:admins":
         if not is_owner:
             return
+        _stop_live(uid)
         STATE.pop(uid, None)
         await _render_admins(cb)
     elif data == "adm:add":
@@ -184,10 +274,11 @@ async def on_cb(_, cb):
         if ok:
             await engine.stop_user_accounts(tid)
             STATE.pop(tid, None)
-            await cb.answer("Admin hata diya gaya!")
+            _stop_live(tid)
+            await _toast(cb, "Admin hata diya gaya!")
         await _render_admins(cb)
 
-    # --- Voices (strictly per user) ---
+    # --- Voice List ---
     elif data == "v:delmode":
         u = _ui(uid)
         u["del_mode"] = not u["del_mode"]
@@ -195,27 +286,80 @@ async def on_cb(_, cb):
     elif data.startswith("v:pg:"):
         _ui(uid)["page"] = int(data.split(":")[2])
         await _render_voices(cb, uid)
+    elif data.startswith("v:del:"):
+        vid = data.split(":")[2]
+        await db.delete_voice(uid, vid)
+        await _toast(cb, "Deleted!")
+        await _render_voices(cb, uid)
     elif data.startswith("v:open:"):
         vid = data.split(":")[2]
         v = await db.get_voice(uid, vid)
         if not v:
             await _toast(cb, "Clip nahi mili.")
             return
-        await _render_voice_ctrl(cb, uid, v, status="Ready")
-    elif data.startswith("v:play:"):
+        await _show_player(cb, uid, v)
+
+    # --- Live Player Controls ---
+    elif data.startswith("p:bar:"):
         vid = data.split(":")[2]
         v = await db.get_voice(uid, vid)
         if not v:
             await _toast(cb, "Clip nahi mili.")
             return
-        ok, m = await engine.play_voice(uid, v)
-        if ok:
-            await _toast(cb, f"Playing: {v['name']}")
-            await _render_voice_ctrl(cb, uid, v, status="Playing...")
+        pdoc = await db.get_default_player(uid)
+        snap = await engine.get_player_snapshot(uid, pdoc["_id"] if pdoc else None, v)
+        await _toast(cb, f"{kb.fmt_time(snap['pos'])} / {kb.fmt_time(snap['dur'])} ({int(snap['pos'])}s / {int(snap['dur'])}s)")
+    elif data.startswith(("p:play:", "v:play:")):
+        vid = data.split(":")[2]
+        v = await db.get_voice(uid, vid)
+        if not v:
+            await _toast(cb, "Clip nahi mili.")
+            return
+        pdoc = await db.get_default_player(uid)
+        aid = pdoc["_id"] if pdoc else None
+        if aid and engine.current_vid.get(aid) == vid and engine.playing.get(aid) and engine.is_paused.get(aid):
+            ok, m = await engine.resume_audio(uid, aid)
         else:
-            await _toast(cb, m.splitlines()[0])
-            await _render_voice_ctrl(cb, uid, v, status=f"Error: {m[:1200]}")
-    elif data.startswith("v:stop:"):
+            ok, m = await engine.play_voice(uid, v, start_sec=0.0)
+        await _toast(cb, m.splitlines()[0])
+        if ok:
+            await _show_player(cb, uid, v, keep_live=True)
+        else:
+            await _show_player(cb, uid, v, status_override=f"Error: {m[:200]}")
+    elif data.startswith("p:pause:"):
+        vid = data.split(":")[2]
+        v = await db.get_voice(uid, vid)
+        pdoc = await db.get_default_player(uid)
+        if not pdoc:
+            await _toast(cb, "Pehle VC Joiner Account add karo.")
+            return
+        ok, m = await engine.pause_audio(uid, pdoc["_id"])
+        await _toast(cb, m)
+        if v:
+            await _show_player(cb, uid, v)
+    elif data.startswith("p:loop:"):
+        vid = data.split(":")[2]
+        v = await db.get_voice(uid, vid)
+        pdoc = await db.get_default_player(uid)
+        if not pdoc:
+            await _toast(cb, "Pehle VC Joiner Account add karo.")
+            return
+        on = engine.toggle_loop(uid, pdoc["_id"])
+        await _toast(cb, f"Loop: {'ON' if on else 'OFF'}")
+        if v:
+            await _show_player(cb, uid, v)
+    elif data.startswith("p:next:"):
+        vid = data.split(":")[2]
+        voices = await db.list_voices(uid)
+        if not voices:
+            await _toast(cb, "Koi clip saved nahi hai.")
+            return
+        idx = next((i for i, x in enumerate(voices) if x["_id"] == vid), -1)
+        nxt = voices[(idx + 1) % len(voices)]
+        ok, m = await engine.play_voice(uid, nxt, start_sec=0.0)
+        await _toast(cb, f"Next: {nxt['name']}" if ok else m.splitlines()[0])
+        await _show_player(cb, uid, nxt, keep_live=ok, status_override=None if ok else f"Error: {m[:200]}")
+    elif data.startswith(("p:stop:", "v:stop:")):
         vid = data.split(":")[2]
         v = await db.get_voice(uid, vid)
         pdoc = await db.get_default_player(uid)
@@ -225,12 +369,18 @@ async def on_cb(_, cb):
             m = "Koi VC Joiner Account nahi hai."
         await _toast(cb, m)
         if v:
-            await _render_voice_ctrl(cb, uid, v, status=m)
-    elif data.startswith("v:del:"):
-        vid = data.split(":")[2]
-        await db.delete_voice(uid, vid)
-        await cb.answer("Deleted!")
-        await _render_voices(cb, uid)
+            await _show_player(cb, uid, v)
+    elif data.startswith("p:seek:"):
+        parts = data.split(":")
+        vid, delta = parts[2], int(parts[3])
+        v = await db.get_voice(uid, vid)
+        pdoc = await db.get_default_player(uid)
+        if not v or not pdoc:
+            await _toast(cb, "Clip ya VC Joiner Account nahi mila.")
+            return
+        ok, m = await engine.seek_voice(uid, pdoc["_id"], delta, voice_doc=v)
+        await _toast(cb, m.splitlines()[0])
+        await _show_player(cb, uid, v, keep_live=ok, status_override=None if ok else m[:200])
 
     # --- Accounts (strictly per user) ---
     elif data in ("acc:add_pl", "acc:add_tr"):
@@ -251,7 +401,7 @@ async def on_cb(_, cb):
         aid = data.split(":")[2]
         acc = await db.get_account(uid, aid)
         if not acc:
-            await cb.answer("Account nahi mila.", show_alert=False)
+            await _toast(cb, "Account nahi mila.")
             return
         online = aid in engine.clients
         in_vc = engine.in_vc.get(aid, False)
@@ -265,16 +415,16 @@ async def on_cb(_, cb):
         aid = data.split(":")[2]
         acc = await db.get_account(uid, aid)
         if not acc or acc["role"] != "player":
-            await cb.answer("Account nahi mila.", show_alert=False)
+            await _toast(cb, "Account nahi mila.")
             return
         await db.set_default_player(uid, aid)
-        await cb.answer("Default VC Joiner set!")
+        await _toast(cb, "Default VC Joiner set!")
         await _edit(cb, f"**{acc['label']}** ab aapka active VC Joiner Account hai.", kb.account_detail_kb(acc))
     elif data.startswith("acc:del:"):
         aid = data.split(":")[2]
         acc = await db.get_account(uid, aid)
         if not acc:
-            await cb.answer("Account nahi mila.", show_alert=False)
+            await _toast(cb, "Account nahi mila.")
             return
         await _edit(cb, f"Pakka **{acc['label']}** ko delete karna hai?", kb.account_del_confirm_kb(aid))
     elif data.startswith("acc:delc:"):
@@ -283,13 +433,13 @@ async def on_cb(_, cb):
         if acc:
             await engine.stop_account(aid)
             await db.delete_account(uid, aid)
-        await cb.answer("Deleted!")
+        await _toast(cb, "Deleted!")
         accs = await db.list_accounts(uid)
         await _edit(cb, f"**My Accounts** ({len(accs)})", kb.accounts_kb(accs))
 
     # --- Direct VC & Config Controls ---
     elif data == "vc:follow":
-        await cb.answer("VC dhoondh rahe hain...")
+        await _toast(cb, "VC dhoondh rahe hain...")
         pdoc = await db.get_default_player(uid)
         if not pdoc:
             await cb.message.reply_text("Pehle Add Account mein VC Joiner Account add karo.")
@@ -314,24 +464,28 @@ async def on_cb(_, cb):
         pdoc = await db.get_default_player(uid)
         if pdoc:
             _, m = await engine.stop_audio(uid, pdoc["_id"])
-            await cb.answer(m, show_alert=False)
+            await _toast(cb, m)
+            asyncio.create_task(_refresh_live_once(uid))
         else:
-            await cb.answer("Koi VC Joiner Account nahi hai.", show_alert=False)
+            await _toast(cb, "Koi VC Joiner Account nahi hai.")
     elif data == "vc:leave":
         pdoc = await db.get_default_player(uid)
         if pdoc:
             _, m = await engine.leave_vc(pdoc["_id"], manual=True)
-            await cb.answer(m, show_alert=False)
+            await _toast(cb, m)
+            asyncio.create_task(_refresh_live_once(uid))
         else:
-            await cb.answer("Koi VC Joiner Account nahi hai.", show_alert=False)
+            await _toast(cb, "Koi VC Joiner Account nahi hai.")
     elif data == "vc:auto":
         s = await db.get_settings(uid)
         await db.update_settings(uid, auto_follow=not s.get("auto_follow", True))
         await _render_main(cb, uid)
     elif data == "vc:add_g":
+        _stop_live(uid)
         STATE[uid] = {"step": "add_group"}
         await _edit(cb, "Group ka `@username`, `t.me/...` invite link, ya `-100...` chat ID bhejo:", kb.cancel_kb("nav:main"))
     elif data == "set:log":
+        _stop_live(uid)
         STATE[uid] = {"step": "set_log_ch"}
         await _edit(
             cb,
@@ -366,6 +520,7 @@ async def on_media(_, msg):
         ext = msg.document.file_name.rsplit(".", 1)[-1].lower()
     elif msg.video_note:
         ext = "mp4"
+    dur = float(getattr(media, "duration", 0) or 0)
     try:
         saved_msg = await msg.copy(log_ch)
     except Exception as e:
@@ -378,6 +533,7 @@ async def on_media(_, msg):
             "stored_chat_id": log_ch,
             "file_id": media.file_id,
             "ext": ext,
+            "duration": dur,
         },
     }
     await msg.reply_text("Audio mil gayi! Ab iska **naam** likhkar bhejo (direct save ho jayegi):", reply_markup=kb.cancel_kb("nav:voices"))
@@ -410,7 +566,7 @@ async def on_text(_, msg):
             except Exception:
                 name = str(tid)
         if not tid:
-            await msg.reply_text("Valid numeric Telegram User ID bhejo (agar forward privacy ON ho to sirf ID likhkar bhejo).")
+            await msg.reply_text("Valid numeric Telegram User ID bhejo.")
             return
         if tid == int(OWNER_ID):
             STATE.pop(uid, None)
@@ -425,11 +581,7 @@ async def on_text(_, msg):
         )
 
     elif step == "set_log_ch":
-        cid = None
-        if msg.forward_from_chat:
-            cid = msg.forward_from_chat.id
-        elif text.lstrip("-").isdigit():
-            cid = int(text)
+        cid = msg.forward_from_chat.id if msg.forward_from_chat else (int(text) if text.lstrip("-").isdigit() else None)
         if not cid:
             await msg.reply_text("Valid `-100...` ID bhejo ya channel se message forward karo.")
             return
@@ -443,21 +595,24 @@ async def on_text(_, msg):
             return
         pv = st["pending_voice"]
         v = await db.add_voice(uid, text, pv["log_msg_id"], pv["file_id"], pv["ext"], pv["stored_chat_id"])
+        if pv.get("duration"):
+            await db.db().voices.update_one({"_id": v["_id"]}, {"$set": {"duration": float(pv["duration"])}})
+            v["duration"] = float(pv["duration"])
         STATE.pop(uid, None)
-        await msg.reply_text(f"Saved: **{v['name']}**", reply_markup=kb.voice_saved_kb(v["_id"]))
+        p_txt, p_mk, _ = await _build_player_view(uid, v, status_override="Ready")
+        await msg.reply_text(p_txt, reply_markup=p_mk)
 
     elif step == "add_group":
         if not text:
             return
         invite = text if ("t.me/" in text or text.startswith("@")) else ""
-        resolved_cl = None
         tdoc = await db.get_tracker(uid)
-        if tdoc and tdoc["_id"] in engine.clients:
-            resolved_cl = engine.clients[tdoc["_id"]]
-        else:
-            pdoc = await db.get_default_player(uid)
-            if pdoc and pdoc["_id"] in engine.clients:
-                resolved_cl = engine.clients[pdoc["_id"]]
+        pdoc = await db.get_default_player(uid)
+        resolved_cl = (
+            engine.clients.get(tdoc["_id"]) if tdoc else None
+        ) or (
+            engine.clients.get(pdoc["_id"]) if pdoc else None
+        )
         try:
             cid = int(text) if text.lstrip("-").isdigit() else None
             title = text
@@ -504,13 +659,8 @@ async def on_text(_, msg):
             await engine.start_account(acc)
             STATE.pop(uid, None)
             s = await db.get_settings(uid)
-            note = ""
-            if role == "tracker" and me.id != uid:
-                note = "\n\nNote: Is account ki ID aapke Telegram ID se alag hai — Auto-Follow tabhi track karega jab aap apna khud ka Main Account jodo."
-            elif role == "player" and me.id == uid:
-                note = "\n\nNote: Aapne apna hi account VC Joiner mein dala hai — smooth audio ke liye alt account better rehta hai."
             await wait.edit_text(
-                f"**{acc['label']}** (`{'VC Joiner' if role == 'player' else 'Mera Main'}`) save aur online ho gaya!{note}",
+                f"**{acc['label']}** (`{'VC Joiner' if role == 'player' else 'Mera Main'}`) save aur online ho gaya!",
                 reply_markup=kb.main_kb(s, is_owner=is_owner),
             )
         except Exception as e:
@@ -528,6 +678,7 @@ async def main():
     await db.load_admins_cache()
     await bot.start()
     engine.set_bot(bot)
+    engine.on_track_change = lambda u: asyncio.create_task(_refresh_live_once(u))
     await engine.load_all_accounts()
     watcher = asyncio.create_task(engine.auto_follow_loop())
 
@@ -543,6 +694,8 @@ async def main():
     try:
         await stop_event.wait()
     finally:
+        for t in list(LIVE_TASKS.values()):
+            t.cancel()
         watcher.cancel()
         await engine.stop_all()
         await bot.stop()

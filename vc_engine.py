@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -112,6 +113,162 @@ def ensure_silence_file():
             print("[ffmpeg WARN] ffmpeg binary not found on PATH")
 
 
+def _probe_duration_sync(path: str) -> float:
+    if not path or not os.path.exists(path):
+        return 0.0
+    if shutil.which("ffprobe"):
+        r = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1", path,
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        if r.returncode == 0 and (r.stdout or "").strip():
+            try:
+                return max(0.0, float(r.stdout.strip()))
+            except ValueError:
+                pass
+    if shutil.which("ffmpeg"):
+        r = subprocess.run(["ffmpeg", "-i", path], capture_output=True, text=True, check=False)
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", r.stderr or "")
+        if m:
+            return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    if path.lower().endswith(".wav"):
+        try:
+            with wave.open(path, "rb") as wf:
+                fr = wf.getframerate()
+                if fr:
+                    return wf.getnframes() / float(fr)
+        except Exception:
+            pass
+    return 0.0
+
+
+def _build_seek_sync(src_path: str, start_sec: float, aid: str) -> str:
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    ts = int(time.time() * 1000)
+    out_mp3 = os.path.join(CACHE_DIR, f"seek_{aid}_{ts}.mp3")
+    r = subprocess.run(
+        [
+            "ffmpeg", "-y", "-ss", f"{start_sec:.2f}", "-i", src_path,
+            "-vn", "-ar", "48000", "-ac", "2",
+            "-c:a", "libmp3lame", "-b:a", "96k", out_mp3,
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    if r.returncode == 0 and os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 300:
+        return out_mp3
+    ext = src_path.rsplit(".", 1)[-1].lower() if "." in src_path else "ogg"
+    out_cp = os.path.join(CACHE_DIR, f"seek_{aid}_{ts}.{ext}")
+    r2 = subprocess.run(
+        ["ffmpeg", "-y", "-ss", f"{start_sec:.2f}", "-i", src_path, "-vn", "-c:a", "copy", out_cp],
+        capture_output=True, text=True, check=False,
+    )
+    if r2.returncode == 0 and os.path.exists(out_cp) and os.path.getsize(out_cp) > 300:
+        return out_cp
+    raise RuntimeError((r.stderr or r2.stderr or "seek failed")[-200:])
+
+
+def make_audio_stream(path: str):
+    kwargs = {}
+    if AudioQuality is not None:
+        kwargs["audio_parameters"] = AudioQuality.HIGH
+    flags = getattr(MediaStream, "Flags", None)
+    if flags is not None and hasattr(flags, "IGNORE"):
+        kwargs["video_flags"] = flags.IGNORE
+    try:
+        return MediaStream(path, **kwargs)
+    except TypeError:
+        return MediaStream(path)
+
+
+async def _safe_call(obj, names, *args, **kwargs):
+    for name in names:
+        fn = getattr(obj, name, None)
+        if fn is not None:
+            return await fn(*args, **kwargs)
+    return None
+
+
+def ensure_silence_file():
+    if not os.path.exists(SILENCE_FILE) or os.path.getsize(SILENCE_FILE) <= 1000:
+        os.makedirs(os.path.dirname(SILENCE_FILE) or ".", exist_ok=True)
+        frames = b"\x00" * (48000 * 2 * 2 * 3)
+        with wave.open(SILENCE_FILE, "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(48000)
+            wf.writeframes(frames)
+    if not getattr(ensure_silence_file, "_checked", False):
+        ensure_silence_file._checked = True
+        if shutil.which("ffmpeg"):
+            r = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True, check=False)
+            if r.returncode == 0:
+                print("[ffmpeg OK]", (r.stdout or "").splitlines()[0])
+            else:
+                print("[ffmpeg WARN]", (r.stderr or "").strip()[-200:])
+        else:
+            print("[ffmpeg WARN] ffmpeg binary not found on PATH")
+
+
+def _probe_duration_sync(path: str) -> float:
+    if not path or not os.path.exists(path):
+        return 0.0
+    if shutil.which("ffprobe"):
+        r = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1", path,
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        if r.returncode == 0 and (r.stdout or "").strip():
+            try:
+                return max(0.0, float(r.stdout.strip()))
+            except ValueError:
+                pass
+    if shutil.which("ffmpeg"):
+        r = subprocess.run(["ffmpeg", "-i", path], capture_output=True, text=True, check=False)
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", r.stderr or "")
+        if m:
+            return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    if path.lower().endswith(".wav"):
+        try:
+            with wave.open(path, "rb") as wf:
+                fr = wf.getframerate()
+                if fr:
+                    return wf.getnframes() / float(fr)
+        except Exception:
+            pass
+    return 0.0
+
+
+def _build_seek_sync(src_path: str, start_sec: float, aid: str) -> str:
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    ts = int(time.time() * 1000)
+    out_mp3 = os.path.join(CACHE_DIR, f"seek_{aid}_{ts}.mp3")
+    r = subprocess.run(
+        [
+            "ffmpeg", "-y", "-ss", f"{start_sec:.2f}", "-i", src_path,
+            "-vn", "-ar", "48000", "-ac", "2",
+            "-c:a", "libmp3lame", "-b:a", "96k", out_mp3,
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    if r.returncode == 0 and os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 300:
+        return out_mp3
+    ext = src_path.rsplit(".", 1)[-1].lower() if "." in src_path else "ogg"
+    out_cp = os.path.join(CACHE_DIR, f"seek_{aid}_{ts}.{ext}")
+    r2 = subprocess.run(
+        ["ffmpeg", "-y", "-ss", f"{start_sec:.2f}", "-i", src_path, "-vn", "-c:a", "copy", out_cp],
+        capture_output=True, text=True, check=False,
+    )
+    if r2.returncode == 0 and os.path.exists(out_cp) and os.path.getsize(out_cp) > 300:
+        return out_cp
+    raise RuntimeError((r.stderr or r2.stderr or "seek failed")[-200:])
+
+
 def make_audio_stream(path: str):
     kwargs = {}
     if AudioQuality is not None:
@@ -146,6 +303,19 @@ class VCEngine:
         self.in_vc = {}
         self.playing = {}
         self.is_muted = {}
+        self.is_paused = {}
+        self.stopped = {}
+        self.loop_mode = {}
+        self.current_vid = {}
+        self.current_vdoc = {}
+        self.duration = {}
+        self.base_offset = {}
+        self.started_at = {}
+        self.paused_pos = {}
+        self.ignore_end_until = {}
+        self._prev_seek = {}
+        self.dur_cache = {}
+        self.on_track_change = None
         self.call_to_chat = {}
         self.chat_id_map = {}
         self.last_follow_ts = {}
@@ -164,6 +334,26 @@ class VCEngine:
 
     def set_bot(self, bot_client):
         self.bot = bot_client
+
+    def _notify_ui(self, uid: int):
+        cb = self.on_track_change
+        if cb and uid:
+            try:
+                cb(int(uid))
+            except Exception:
+                pass
+
+    def _cleanup_seek_file(self, aid: str, keep_path: str = None):
+        old = self._prev_seek.get(aid)
+        if old and old != keep_path and os.path.exists(old):
+            try:
+                os.remove(old)
+            except Exception:
+                pass
+        if keep_path and os.path.basename(keep_path).startswith(f"seek_{aid}_"):
+            self._prev_seek[aid] = keep_path
+        else:
+            self._prev_seek.pop(aid, None)
 
     def _register_chat_id(self, cid: int):
         cid = int(cid)
@@ -222,6 +412,9 @@ class VCEngine:
         self.in_vc[aid] = False
         self.playing[aid] = False
         self.is_muted[aid] = True
+        self.is_paused[aid] = False
+        self.stopped[aid] = False
+        self.loop_mode[aid] = False
 
         if acc_doc["role"] == "player":
             call = PyTgCalls(client)
@@ -249,15 +442,13 @@ class VCEngine:
                 await cl.stop()
             except Exception:
                 pass
+        self._cleanup_seek_file(aid)
         for d in (
-            self.roles,
-            self.labels,
-            self.acc_owner,
-            self.client_user_id,
-            self.current_chat,
-            self.in_vc,
-            self.playing,
-            self.is_muted,
+            self.roles, self.labels, self.acc_owner, self.client_user_id,
+            self.current_chat, self.in_vc, self.playing, self.is_muted,
+            self.is_paused, self.stopped, self.loop_mode, self.current_vid,
+            self.current_vdoc, self.duration, self.base_offset, self.started_at,
+            self.paused_pos, self.ignore_end_until,
         ):
             d.pop(aid, None)
 
@@ -326,7 +517,6 @@ class VCEngine:
             pass
 
     async def _is_user_in_vc(self, client, chat_id, uid, scanner_aid=None):
-        """Returns True (in VC), False (definitely not in VC / call ended), or None (transient error)."""
         try:
             peer = await client.resolve_peer(chat_id)
             if isinstance(peer, raw.types.InputPeerChannel):
@@ -455,7 +645,6 @@ class VCEngine:
                             continue
                         aid = pdoc["_id"]
 
-                        # Fast 1-2s auto-leave check while VC Joiner is in a VC
                         if self.in_vc.get(aid) and self.current_chat.get(aid):
                             if self.client_user_id.get(aid) == uid:
                                 continue
@@ -470,7 +659,6 @@ class VCEngine:
                                         await self.handle_user_left_vc(uid, cid, instant=True)
                             continue
 
-                        # Idle search: check saved groups every 6s, full dialogs every 25s
                         if now - self._last_group_scan.get(uid, 0) < 6:
                             continue
                         self._last_group_scan[uid] = now
@@ -550,6 +738,7 @@ class VCEngine:
         self.last_follow_ts.pop((uid, chat_id), None)
         ok, _ = await self.leave_vc(aid, manual=False)
         if ok and self.bot:
+            self._notify_ui(uid)
             try:
                 await self.bot.send_message(
                     uid,
@@ -629,6 +818,7 @@ class VCEngine:
             self.current_chat[aid] = chat_id
             self.in_vc[aid] = True
             self.playing[aid] = False
+            self.is_paused[aid] = False
             self.is_muted[aid] = True
             self.manual_leave_ts.pop((int(uid), chat_id), None)
             try:
@@ -651,7 +841,12 @@ class VCEngine:
                 pass
         self.in_vc[aid] = False
         self.playing[aid] = False
+        self.is_paused[aid] = False
+        self.stopped[aid] = True
+        self.base_offset[aid] = 0.0
+        self.paused_pos[aid] = 0.0
         self.current_chat.pop(aid, None)
+        self._cleanup_seek_file(aid)
         return True, "VC leave kar di."
 
     async def download_voice(self, uid: int, voice_doc):
@@ -664,7 +859,60 @@ class VCEngine:
         msg = await self.bot.get_messages(log_ch, voice_doc["log_msg_id"])
         return await msg.download(file_name=path)
 
-    async def play_voice(self, uid: int, voice_doc, aid=None, chat_id=None):
+    async def get_voice_duration(self, uid: int, voice_doc) -> float:
+        vid = voice_doc["_id"]
+        if vid in self.dur_cache and self.dur_cache[vid] > 0:
+            return self.dur_cache[vid]
+        if float(voice_doc.get("duration") or 0) > 0:
+            d = float(voice_doc["duration"])
+            self.dur_cache[vid] = d
+            return d
+        try:
+            path = await self.download_voice(uid, voice_doc)
+            d = await asyncio.to_thread(_probe_duration_sync, path)
+            if d > 0:
+                self.dur_cache[vid] = d
+                await db.db().voices.update_one({"_id": vid}, {"$set": {"duration": d}})
+                return d
+        except Exception:
+            pass
+        return 0.0
+
+    def get_position(self, aid: str) -> float:
+        if not aid or not self.playing.get(aid):
+            return 0.0
+        dur = float(self.duration.get(aid) or 0.0)
+        if self.is_paused.get(aid):
+            pos = float(self.paused_pos.get(aid) or 0.0)
+        else:
+            pos = float(self.base_offset.get(aid) or 0.0) + max(
+                0.0, time.monotonic() - float(self.started_at.get(aid) or time.monotonic())
+            )
+        if dur > 0:
+            pos = min(pos, dur)
+        return max(0.0, pos)
+
+    async def get_player_snapshot(self, uid: int, aid: str, voice_doc):
+        vid = voice_doc["_id"]
+        is_this = bool(aid and self.current_vid.get(aid) == vid)
+        loop_on = bool(aid and self.loop_mode.get(aid, False))
+        if is_this and self.playing.get(aid):
+            dur = float(self.duration.get(aid) or await self.get_voice_duration(uid, voice_doc))
+            pos = self.get_position(aid)
+            paused = bool(self.is_paused.get(aid))
+            return {
+                "pos": pos, "dur": dur, "loop": loop_on,
+                "playing": True, "paused": paused,
+                "status": "Paused" if paused else "Playing",
+            }
+        dur = await self.get_voice_duration(uid, voice_doc)
+        if is_this and self.stopped.get(aid):
+            st = "Stopped"
+        else:
+            st = "Ready"
+        return {"pos": 0.0, "dur": dur, "loop": loop_on, "playing": False, "paused": False, "status": st}
+
+    async def play_voice(self, uid: int, voice_doc, aid=None, chat_id=None, start_sec=0.0):
         if int(voice_doc.get("owner_id", -1)) != int(uid):
             return False, "Clip nahi mili."
         s = await db.get_settings(uid)
@@ -686,29 +934,46 @@ class VCEngine:
         ok_chat, chat_err = await self._ensure_joined_chat(uid, self.clients[aid], chat_id)
         if not ok_chat:
             return False, chat_err
-
         ok_ff, ff_err = _ffmpeg_ok_or_error()
         if not ok_ff:
             return False, ff_err
-
         try:
-            path = await self.download_voice(uid, voice_doc)
+            src_path = await self.download_voice(uid, voice_doc)
         except Exception as e:
             return False, f"Clip download error: {_fmt_err(e)}"
 
+        dur = await self.get_voice_duration(uid, voice_doc)
+        start_sec = max(0.0, float(start_sec or 0.0))
+        stream_path = src_path
+        if start_sec >= 0.5:
+            try:
+                stream_path = await asyncio.to_thread(_build_seek_sync, src_path, start_sec, aid)
+            except Exception as e:
+                return False, f"Seek error: {_fmt_err(e)}"
+
         call = self.calls[aid]
         already_in = bool(self.in_vc.get(aid) and self.current_chat.get(aid) == chat_id)
+        self.ignore_end_until[aid] = time.monotonic() + 2.0
         try:
-            await self._call_play(call, chat_id, path, already_in=already_in)
+            await self._call_play(call, chat_id, stream_path, already_in=already_in)
         except Exception as e:
-            self.playing[aid] = False
+            self.ignore_end_until[aid] = 0.0
             traceback.print_exc()
             return False, f"Play error: {_short_tb(e)}"
 
         self.playing[aid] = True
+        self.is_paused[aid] = False
+        self.stopped[aid] = False
         self.current_chat[aid] = chat_id
         self.in_vc[aid] = True
         self.is_muted[aid] = False
+        self.current_vid[aid] = voice_doc["_id"]
+        self.current_vdoc[aid] = voice_doc
+        self.duration[aid] = dur
+        self.base_offset[aid] = start_sec
+        self.paused_pos[aid] = start_sec
+        self.started_at[aid] = time.monotonic()
+        self._cleanup_seek_file(aid, keep_path=stream_path)
         try:
             await _safe_call(call, ["unmute", "unmute_stream"], chat_id)
         except Exception as e:
@@ -716,13 +981,82 @@ class VCEngine:
         await db.update_settings(uid, active_group=chat_id)
         return True, f"Playing: {voice_doc['name']}"
 
+    async def pause_audio(self, uid: int, aid: str):
+        if aid not in self.calls or self.acc_owner.get(aid) != int(uid):
+            return False, "VC Joiner Account online nahi hai."
+        if not self.playing.get(aid):
+            return False, "Abhi kuch play nahi ho raha."
+        if self.is_paused.get(aid):
+            return False, "Already paused — ▷ se chalao."
+        cid = self.current_chat.get(aid)
+        if not cid:
+            return False, "Active VC nahi hai."
+        try:
+            await _safe_call(self.calls[aid], ["pause", "pause_stream"], cid)
+        except Exception as e:
+            return False, f"Pause error: {_fmt_err(e)}"
+        self.paused_pos[aid] = self.get_position(aid)
+        self.is_paused[aid] = True
+        return True, f"Paused ({int(self.paused_pos[aid])}s)"
+
+    async def resume_audio(self, uid: int, aid: str):
+        if aid not in self.calls or self.acc_owner.get(aid) != int(uid):
+            return False, "VC Joiner Account online nahi hai."
+        if not self.is_paused.get(aid):
+            return False, "Audio paused nahi hai."
+        cid = self.current_chat.get(aid)
+        if not cid:
+            return False, "Active VC nahi hai."
+        try:
+            await _safe_call(self.calls[aid], ["resume", "resume_stream"], cid)
+            await _safe_call(self.calls[aid], ["unmute", "unmute_stream"], cid)
+        except Exception as e:
+            return False, f"Resume error: {_fmt_err(e)}"
+        self.base_offset[aid] = float(self.paused_pos.get(aid) or 0.0)
+        self.started_at[aid] = time.monotonic()
+        self.is_paused[aid] = False
+        self.is_muted[aid] = False
+        return True, "Resumed"
+
+    async def seek_voice(self, uid: int, aid: str, delta_sec: float, voice_doc=None):
+        vdoc = voice_doc or self.current_vdoc.get(aid)
+        if not vdoc:
+            return False, "Pehle clip select karo."
+        dur = await self.get_voice_duration(uid, vdoc)
+        same_loaded = self.current_vid.get(aid) == vdoc["_id"] and self.playing.get(aid)
+        cur = self.get_position(aid) if same_loaded else 0.0
+        target = cur + float(delta_sec)
+        if target < 0:
+            target = 0.0
+        if dur > 2 and target > dur - 1.5:
+            if same_loaded and cur >= dur - 2.0 and delta_sec > 0:
+                return False, "Clip khatam hone wali hai."
+            target = max(0.0, dur - 1.5)
+        ok, msg = await self.play_voice(uid, vdoc, aid=aid, start_sec=target)
+        if ok:
+            return True, f"Seek: {int(target)}s / {int(dur)}s"
+        return False, msg
+
+    def toggle_loop(self, uid: int, aid: str) -> bool:
+        if aid not in self.acc_owner or self.acc_owner.get(aid) != int(uid):
+            return False
+        nxt = not self.loop_mode.get(aid, False)
+        self.loop_mode[aid] = nxt
+        return nxt
+
     async def stop_audio(self, uid: int, aid: str):
         if aid not in self.calls or self.acc_owner.get(aid) != int(uid):
             return False, "VC Joiner Account online nahi hai."
         cid = self.current_chat.get(aid)
         self.playing[aid] = False
+        self.is_paused[aid] = False
+        self.stopped[aid] = True
+        self.base_offset[aid] = 0.0
+        self.paused_pos[aid] = 0.0
+        self._cleanup_seek_file(aid)
         if not cid or not self.in_vc.get(aid):
-            return True, "Abhi kuch play nahi ho raha."
+            return True, "Stopped."
+        self.ignore_end_until[aid] = time.monotonic() + 1.5
         try:
             ensure_silence_file()
             await self._call_play(self.calls[aid], cid, SILENCE_FILE, already_in=True)
@@ -730,22 +1064,25 @@ class VCEngine:
             self.is_muted[aid] = True
         except Exception as e:
             print(f"[Stop warn] {_fmt_err(e)}")
-        return True, "Audio stop ho gayi."
-
-    async def stop_all_audio(self):
-        for aid in list(self.calls.keys()):
-            uid = self.acc_owner.get(aid)
-            if uid:
-                await self.stop_audio(uid, aid)
+        return True, "Stopped."
 
     async def _on_stream_end(self, aid, chat_id):
         if aid not in self.calls or not self.in_vc.get(aid):
             return
         if chat_id and self.current_chat.get(aid) != chat_id:
             return
+        if time.monotonic() < self.ignore_end_until.get(aid, 0.0):
+            return
+        if self.is_paused.get(aid):
+            return
         uid = self.acc_owner.get(aid)
         if self.playing.get(aid) and uid:
+            if self.loop_mode.get(aid) and self.current_vdoc.get(aid):
+                await self.play_voice(uid, self.current_vdoc[aid], aid=aid, start_sec=0.0)
+                self._notify_ui(uid)
+                return
             await self.stop_audio(uid, aid)
+            self._notify_ui(uid)
         elif self.current_chat.get(aid):
             try:
                 ensure_silence_file()

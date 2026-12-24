@@ -25,6 +25,27 @@ def btn(text, data=None, url=None, style=None):
         return InlineKeyboardButton(text, **kw)
 
 
+def fmt_time(sec):
+    s = max(0, int(sec or 0))
+    m, r = divmod(s, 60)
+    h, m = divmod(m, 60)
+    if h:
+        return f"{h}:{m:02d}:{r:02d}"
+    return f"{m:02d}:{r:02d}"
+
+
+def make_progress_bar(pos, dur, width=10):
+    d = float(dur or 0)
+    p = max(0.0, float(pos or 0))
+    if d <= 0:
+        return f"{fmt_time(p)} {'─' * width}♪ --:--"
+    p = min(p, d)
+    filled = int(round((p / d) * width))
+    filled = max(0, min(width, filled))
+    bar = ("━" * filled) + "♪" + ("─" * (width - filled))
+    return f"{fmt_time(p)} {bar} {fmt_time(d)}"
+
+
 def main_kb(settings, is_owner=False):
     af = settings.get("auto_follow", True)
     rows = [
@@ -53,19 +74,28 @@ def cancel_kb(back_data="nav:main"):
     return InlineKeyboardMarkup([[btn("Cancel", back_data, style="danger")]])
 
 
+def player_kb(vid, pos=0, dur=0, loop_on=False):
+    bar = make_progress_bar(pos, dur, width=10)
+    loop_lbl = "↻•" if loop_on else "↻"
+    return InlineKeyboardMarkup([
+        [btn(bar, f"p:bar:{vid}", style="danger")],
+        [
+            btn("▷", f"p:play:{vid}", style="danger"),
+            btn("II", f"p:pause:{vid}", style="danger"),
+            btn(loop_lbl, f"p:loop:{vid}", style="primary"),
+            btn("►►|", f"p:next:{vid}", style="success"),
+            btn("□", f"p:stop:{vid}", style="success"),
+        ],
+        [
+            btn("« -20", f"p:seek:{vid}:-20", style="primary"),
+            btn("20+ »", f"p:seek:{vid}:20", style="success"),
+        ],
+        [btn("Back", "nav:voices", style="primary")],
+    ])
+
+
 def voice_saved_kb(vid):
-    return InlineKeyboardMarkup([
-        [btn("Play", f"v:play:{vid}", style="success"), btn("Stop", f"v:stop:{vid}", style="danger")],
-        [btn("Delete", f"v:del:{vid}", style="danger"), btn("Play Voice", "nav:voices", style="primary")],
-        [btn("Menu", "nav:main", style="primary")],
-    ])
-
-
-def voice_ctrl_kb(vid):
-    return InlineKeyboardMarkup([
-        [btn("Play", f"v:play:{vid}", style="success"), btn("Stop", f"v:stop:{vid}", style="danger")],
-        [btn("Delete", f"v:del:{vid}", style="danger"), btn("Back", "nav:voices", style="primary")],
-    ])
+    return player_kb(vid, 0, 0, False)
 
 
 def voices_kb(voices, page, per_page, delete_mode=False):
