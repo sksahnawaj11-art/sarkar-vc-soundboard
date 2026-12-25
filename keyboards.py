@@ -81,9 +81,9 @@ def player_kb(vid, pos=0, dur=0, loop_on=False, autoplay_on=False):
             btn("⏭", f"p:skip:{vid}"),
         ],
         [
-            btn("✕", f"p:stop:{vid}", style="danger"),
+            btn("⛔ ×", f"p:stop:{vid}"),
             btn(f"↻ ({'On' if loop_on else 'Off'})", f"p:loop:{vid}", style="primary"),
-            btn(f"✨ AUTOPLAY ({'On' if autoplay_on else 'Off'})", f"p:autoplay:{vid}", style="success" if autoplay_on else "danger"),
+            btn(f"✨ AUTO ({'On' if autoplay_on else 'Off'})", f"p:autoplay:{vid}", style="success" if autoplay_on else None),
         ],
     ])
 
@@ -103,16 +103,16 @@ def yt_kb(running=False, paused=False, pos=0, dur=0, loop_on=False, autoplay_on=
                 btn("⏭", "yt:skip"),
             ],
             [
-                btn("✕", "yt:stop", style="danger"),
+                btn("⛔ ×", "yt:stop"),
                 btn(f"↻ ({'On' if loop_on else 'Off'})", "yt:loop", style="primary"),
-                btn(f"✨ AUTOPLAY ({'On' if autoplay_on else 'Off'})", "yt:autoplay", style="success" if autoplay_on else "danger"),
+                btn(f"✨ AUTO ({'On' if autoplay_on else 'Off'})", "yt:autoplay", style="success" if autoplay_on else None),
             ],
         ])
     return InlineKeyboardMarkup([
         [
-            btn("⏭", "yt:skip", style="primary"),
-            btn("✕", "yt:stop", style="danger"),
-            btn(f"✨ AUTOPLAY ({'On' if autoplay_on else 'Off'})", "yt:autoplay", style="success" if autoplay_on else "danger"),
+            btn("⏭", "yt:skip"),
+            btn("⛔ ×", "yt:stop"),
+            btn(f"✨ AUTO ({'On' if autoplay_on else 'Off'})", "yt:autoplay", style="success" if autoplay_on else None),
         ],
     ])
 
