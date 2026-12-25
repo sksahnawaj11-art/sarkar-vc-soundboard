@@ -316,6 +316,7 @@ class VCEngine:
         self._prev_seek = {}
         self.dur_cache = {}
         self.on_track_change = None
+        self.on_track_end = None
         self.call_to_chat = {}
         self.chat_id_map = {}
         self.last_follow_ts = {}
@@ -1159,6 +1160,16 @@ class VCEngine:
             if self.loop_mode.get(aid) and self.current_vdoc.get(aid):
                 await self.play_voice(uid, self.current_vdoc[aid], aid=aid, start_sec=0.0)
                 self._notify_ui(uid)
+                return
+            if self.loop_mode.get(aid) and str(self.current_vid.get(aid, "")).startswith("yt:") and self.current_yt_track.get(aid):
+                await self.play_yt_track(uid, self.current_yt_track[aid], aid=aid)
+                self._notify_ui(uid)
+                return
+            prev_vid = self.current_vid.get(aid)
+            self.playing[aid] = False
+            self.is_paused[aid] = False
+            if self.on_track_end:
+                asyncio.create_task(self.on_track_end(uid, aid, prev_vid))
                 return
             await self.stop_audio(uid, aid)
             self._notify_ui(uid)
