@@ -554,7 +554,7 @@ async def _render_voices(cb, uid: int):
     voices = await db.list_voices(uid)
     mode = "ᴅᴇʟᴇᴛᴇ ᴍᴏᴅᴇ ᴏɴ — ᴊɪꜱ ᴄʟɪᴘ ᴘᴀʀ ᴛᴀᴘ ᴋᴀʀᴏɢᴇ ᴅᴇʟᴇᴛᴇ ʜᴏ ᴊᴀʏᴇɢɪ." if u["del_mode"] else "ᴄʟɪᴘ ᴘᴀʀ ᴛᴀᴘ ᴋᴀʀᴏ — ᴘʟᴀʏᴇʀ ᴄᴀʀᴅ ᴋʜᴜʟᴇɢᴀ."
     txt = f"▶ <b>ᴘʟᴀʏ ᴠᴏɪᴄᴇ</b> (<code>{len(voices)}</code> saved)\n<blockquote>{mode}</blockquote>"
-    await _edit_card_cb(cb, txt, kb.voices_kb(voices, u["page"], 10, u["del_mode"]))
+    await _edit_card_cb(cb, txt, kb.voices_kb(voices, u["page"], 12, u["del_mode"]))
 
 
 async def _render_add_account(cb):

@@ -233,3 +233,147 @@ def admins_kb(admins):
         rows.append([btn(f"👤 {nm} ({a['user_id']})", "noop"), btn("🗑️ REMOVE", f"adm:del:{a['user_id']}", style="danger")])
     rows.append([btn("🏠 MENU", "nav:main")])
     return InlineKeyboardMarkup(rows)
+
+
+def player_kb(vid, pos=0, dur=0, loop_on=False, autoplay_on=False):
+    bar = make_progress_bar(pos, dur, width=9)
+    return InlineKeyboardMarkup([
+        [btn(bar, f"p:bar:{vid}", style="danger")],
+        [
+            btn("⇄", f"p:replay:{vid}", style="success"),
+            btn("⏸", f"p:pause:{vid}"),
+            btn("▶", f"p:play:{vid}", style="primary"),
+            btn("⏭", f"p:skip:{vid}"),
+        ],
+        [
+            btn("⛔ ×", f"p:stop:{vid}"),
+            btn(f"↻ ({'on' if loop_on else 'off'})", f"p:loop:{vid}", style="primary"),
+            btn(f"✨ auto ({'on' if autoplay_on else 'off'})", f"p:autoplay:{vid}", style="success" if autoplay_on else None),
+        ],
+    ])
+
+
+def voice_saved_kb(vid):
+    return player_kb(vid, 0, 0, False, False)
+
+
+def yt_kb(running=False, paused=False, pos=0, dur=0, loop_on=False, autoplay_on=False, yt_url="", has_queue=False):
+    if running:
+        bar = make_progress_bar(pos, dur, width=9)
+        return InlineKeyboardMarkup([
+            [btn(bar, "yt:bar", style="danger")],
+            [
+                btn("⇄", "yt:replay", style="success"),
+                btn("⏸", "yt:pause"),
+                btn("▶", "yt:play", style="primary"),
+                btn("⏭", "yt:skip"),
+            ],
+            [
+                btn("⛔ ×", "yt:stop"),
+                btn(f"↻ ({'on' if loop_on else 'off'})", "yt:loop", style="primary"),
+                btn(f"✨ auto ({'on' if autoplay_on else 'off'})", "yt:autoplay", style="success" if autoplay_on else None),
+            ],
+        ])
+    return InlineKeyboardMarkup([
+        [
+            btn("⏭", "yt:skip"),
+            btn("⛔ ×", "yt:stop"),
+            btn(f"✨ auto ({'on' if autoplay_on else 'off'})", "yt:autoplay", style="success" if autoplay_on else None),
+        ],
+    ])
+
+
+def yt_queue_kb(has_current=False, has_queue=False):
+    rows = []
+    if has_queue:
+        rows.append([btn("clear q", "yt:clear_q", style="danger"), btn("⏭ skip", "yt:skip", style="success")])
+    if has_current:
+        rows.append([btn("‹ player", "yt:back_player", style="primary")])
+    rows.append([btn("⌂ menu", "nav:main", style="primary")])
+    return InlineKeyboardMarkup(rows)
+
+
+def voices_kb(voices, page, per_page, delete_mode=False):
+    rows = []
+    total = len(voices)
+    max_page = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, max_page - 1))
+    chunk = voices[page * per_page : (page + 1) * per_page]
+
+    buf = []
+    for v in chunk:
+        if delete_mode:
+            buf.append(btn(f"× {v['name'][:9]}", f"v:del:{v['_id']}", style="danger"))
+        else:
+            buf.append(btn(f"▸ {v['name'][:9]}", f"v:open:{v['_id']}", style="success"))
+        if len(buf) == 3:
+            rows.append(buf)
+            buf = []
+    if buf:
+        rows.append(buf)
+
+    if max_page > 1:
+        rows.append([
+            btn("‹ prev", f"v:pg:{max(0, page - 1)}", style="primary"),
+            btn(f"{page + 1}/{max_page}", "noop"),
+            btn("next ›", f"v:pg:{min(max_page - 1, page + 1)}", style="primary"),
+        ])
+
+    del_lbl = "✓ done" if delete_mode else "× delete"
+    rows.append([btn("■ stop", "vc:stop", style="danger"), btn(del_lbl, "v:delmode", style="success" if delete_mode else None)])
+    rows.append([btn("＋ add voice", "nav:add_v", style="primary"), btn("⌂ menu", "nav:main")])
+    return InlineKeyboardMarkup(rows)
+
+
+def add_account_kb():
+    return InlineKeyboardMarkup([
+        [btn("＋ vc joiner (alt)", "acc:add_pl", style="success")],
+        [btn("＋ main tracker", "acc:add_tr", style="primary")],
+        [btn("⚙ my acc", "nav:acc"), btn("⌂ menu", "nav:main")],
+    ])
+
+
+def accounts_kb(accounts):
+    rows = [[btn("＋ account", "nav:add_acc", style="success")]]
+    buf = []
+    for a in accounts:
+        if a["role"] == "player":
+            tag = "vc*" if a.get("is_default") else "vc"
+            st = "success" if a.get("is_default") else None
+        else:
+            tag = "main"
+            st = "primary"
+        buf.append(btn(f"[{tag}] {a['label'][:10]}", f"acc:v:{a['_id']}", style=st))
+        if len(buf) == 2:
+            rows.append(buf)
+            buf = []
+    if buf:
+        rows.append(buf)
+    rows.append([btn("⌂ menu", "nav:main")])
+    return InlineKeyboardMarkup(rows)
+
+
+def account_detail_kb(acc):
+    aid = acc["_id"]
+    rows = []
+    if acc["role"] == "player":
+        rows.append([btn("★ default", f"acc:def:{aid}", style="primary"), btn("× delete", f"acc:del:{aid}", style="danger")])
+    else:
+        rows.append([btn("× delete", f"acc:del:{aid}", style="danger")])
+    rows.append([btn("‹ back", "nav:acc")])
+    return InlineKeyboardMarkup(rows)
+
+
+def account_del_confirm_kb(aid):
+    return InlineKeyboardMarkup([
+        [btn("✓ delete", f"acc:delc:{aid}", style="danger"), btn("× cancel", f"acc:v:{aid}")],
+    ])
+
+
+def admins_kb(admins):
+    rows = [[btn("＋ add admin", "adm:add", style="success")]]
+    for a in admins:
+        nm = (a.get("name") or str(a["user_id"]))[:12]
+        rows.append([btn(f"{nm} ({a['user_id']})", "noop"), btn("× remove", f"adm:del:{a['user_id']}", style="danger")])
+    rows.append([btn("⌂ menu", "nav:main")])
+    return InlineKeyboardMarkup(rows)
