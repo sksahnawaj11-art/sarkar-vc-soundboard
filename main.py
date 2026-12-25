@@ -3,6 +3,7 @@ import html
 import inspect
 import os
 import random
+import re
 import signal
 import time
 from pyrogram import Client, filters
@@ -36,11 +37,19 @@ CMD_LIST = [
 ]
 FALLBACK_AUTOPLAY_QUERIES = [
     "hindi romantic song",
-    "lofi chill hindi",
-    "bollywood hit song",
-    "arijit singh song",
+    "latest bollywood song",
+    "lofi chill hindi song",
     "punjabi hit song",
+    "arijit singh hits",
+    "90s hindi hit song",
+    "hindi sad song",
+    "hindi party song",
 ]
+_AUTO_LOCKS = {}
+_AUTO_GEN = {}
+_LAST_ENDED_SIG = {}
+_RECENT_YT = {}
+_RECENT_VOICES = {}
 
 
 def _esc(s) -> str:
@@ -422,40 +431,271 @@ async def _present_voice_card(uid: int, vdoc: dict, chat_id: int = None, edit_ms
     return sent
 
 
+def _dur_to_sec(dur_str) -> float:
+    s = str(dur_str or "").strip()
+    if not s or "-" in s:
+        return 0.0
+    try:
+        parts = [int(p) for p in s.split(":") if p.strip().isdigit()]
+        if not parts:
+            return 0.0
+        total = 0
+        for p in parts:
+            total = total * 60 + p
+        return float(total)
+    except Exception:
+        return 0.0
+
+
+def _push_recent(store: dict, uid: int, item: str, limit: int = 15):
+    if not item:
+        return
+    arr = store.setdefault(int(uid), [])
+    if item in arr:
+        arr.remove(item)
+    arr.append(item)
+    if len(arr) > limit:
+        del arr[:-limit]
+
+
+def _bar_txt(pct: int) -> str:
+    p = max(0, min(100, int(pct)))
+    filled = p // 10
+    return ("▰" * filled) + ("▱" * (10 - filled))
+
+
+async def _update_markup_keep_media(msg, markup, caption: str = None):
+    try:
+        if caption is not None:
+            if msg.photo:
+                await bot.edit_message_caption(msg.chat.id, msg.id, caption=caption, reply_markup=markup, parse_mode=ParseMode.HTML)
+            else:
+                await bot.edit_message_text(msg.chat.id, msg.id, caption, reply_markup=markup, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+        else:
+            await bot.edit_message_reply_markup(msg.chat.id, msg.id, reply_markup=markup)
+    except MessageNotModified:
+        pass
+    except Exception:
+        try:
+            await bot.edit_message_reply_markup(msg.chat.id, msg.id, reply_markup=markup)
+        except Exception:
+            pass
+
+
+async def _search_fresh_yt(uid: int, base_title: str = "", on_progress=None):
+    recent = set(_RECENT_YT.get(int(uid), []))
+    queries = []
+    bt = re.sub(r"[\(\)\[\]\|].*?$", "", str(base_title or "")).strip()
+    bt = " ".join(bt.split()[:4]).strip()
+    if len(bt) >= 4:
+        queries.append(f"{bt} song")
+    pool_q = list(FALLBACK_AUTOPLAY_QUERIES)
+    random.shuffle(pool_q)
+    queries.extend(pool_q[:3])
+
+    if on_progress:
+        await on_progress(15, "ꜱᴇᴀʀᴄʜɪɴɢ ɴᴇxᴛ ᴍᴜꜱɪᴄ...")
+
+    for q in queries:
+        try:
+            from youtubesearchpython.__future__ import VideosSearch
+            res = await asyncio.wait_for(VideosSearch(q, limit=10).next(), timeout=10)
+            cands = []
+            for item in (res.get("result") or []):
+                vid = item.get("id")
+                ds = _dur_to_sec(item.get("duration"))
+                if not vid or vid in recent or (ds and (ds < 40 or ds > 600)):
+                    continue
+                cands.append({
+                    "vid": vid,
+                    "title": (item.get("title") or q)[:80],
+                    "duration": item.get("duration") or "--:--",
+                    "url": item.get("link") or f"https://www.youtube.com/watch?v={vid}",
+                })
+            if cands:
+                pick = random.choice(cands[:5])
+                if on_progress:
+                    await on_progress(38, "ᴀᴛᴛᴀᴄʜɪɴɢ...", pick["title"])
+                return pick, ""
+        except Exception:
+            pass
+
+        try:
+            def _multi(qq):
+                import yt_dlp
+                opts = {"quiet": True, "no_warnings": True, "skip_download": True, "extract_flat": True}
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    return ydl.extract_info(f"ytsearch8:{qq}", download=False)
+            info = await asyncio.to_thread(_multi, q)
+            cands = []
+            for e in (info.get("entries") or []):
+                if not e:
+                    continue
+                vid = e.get("id")
+                ds = float(e.get("duration") or 0)
+                if not vid or vid in recent or (ds and (ds < 40 or ds > 600)):
+                    continue
+                cands.append({
+                    "vid": vid,
+                    "title": (e.get("title") or q)[:80],
+                    "duration": kb.fmt_time(ds) if ds else "--:--",
+                    "url": e.get("url") or f"https://www.youtube.com/watch?v={vid}",
+                })
+            if cands:
+                pick = random.choice(cands[:5])
+                if on_progress:
+                    await on_progress(38, "ᴀᴛᴛᴀᴄʜɪɴɢ...", pick["title"])
+                return pick, ""
+        except Exception:
+            pass
+
+    res = await search_yt(random.choice(FALLBACK_AUTOPLAY_QUERIES))
+    track = res[0] if isinstance(res, tuple) else res
+    if track:
+        if on_progress:
+            await on_progress(38, "ᴀᴛᴛᴀᴄʜɪɴɢ...", track["title"])
+        return track, ""
+    return None, "Autoplay track nahi mila."
+
+
+async def _make_status_cb(wait, header: str):
+    state = {"pct": 1, "ts": 0.0}
+
+    async def _prog(pct: int, label: str, title: str = ""):
+        now = asyncio.get_running_loop().time()
+        if pct < 100 and (pct == state["pct"] or (now - state["ts"]) < 0.75):
+            return
+        state["pct"] = pct
+        state["ts"] = now
+        hdr = f"♪ <b>{_esc(title)}</b>\n" if title else ""
+        top = f"✨ <b>{_esc(header)}</b>\n" if header else ""
+        try:
+            await wait.edit_text(
+                f"{top}{hdr}✦ <b>{_esc(label)}</b>\n<code>{_bar_txt(pct)} {pct}%</code>",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
+
+    return _prog
+
+
+async def _play_yt_now_with_status(uid: int, aid: str, track: dict, chat_id: int, header: str = "", by_name: str = ""):
+    gen = _AUTO_GEN.get(uid, 0)
+    wait = await bot.send_message(
+        chat_id,
+        f"✨ <b>{_esc(header or 'ʟᴏᴀᴅɪɴɢ...')}</b>\n♪ <b>{_esc(track.get('title', 'Track'))}</b>\n✦ <b>ᴀᴛᴛᴀᴄʜɪɴɢ...</b>\n<code>{_bar_txt(40)} 40%</code>",
+        parse_mode=ParseMode.HTML,
+    )
+    _prog = await _make_status_cb(wait, header)
+    await _prog(52, "ᴅᴏᴡɴʟᴏᴀᴅɪɴɢ & ᴀᴛᴛᴀᴄʜɪɴɢ...", track["title"])
+    if _AUTO_GEN.get(uid, 0) != gen:
+        await _safe_del(wait)
+        return False, "Cancelled"
+    if "on_progress" in inspect.signature(engine.play_yt_track).parameters:
+        ok, m = await engine.play_yt_track(uid, track, aid=aid, on_progress=lambda p, l, _t=track["title"]: _prog(p, l, _t))
+    else:
+        ok, m = await engine.play_yt_track(uid, track, aid=aid)
+    if _AUTO_GEN.get(uid, 0) != gen:
+        await _safe_del(wait)
+        return False, "Cancelled"
+    if not ok:
+        yt_mgr.current.pop(int(uid), None)
+        try:
+            await wait.edit_text(f"♪ <b>{_esc(track['title'])}</b>\n✖ <b>ᴇʀʀᴏʀ:</b> <code>{_esc(m)}</code>", parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        return False, m
+    _push_recent(_RECENT_YT, uid, track.get("vid", ""))
+    yt_mgr.current[int(uid)] = track
+    await _present_yt_card(uid, track, chat_id=chat_id, edit_msg=wait, by_name=by_name or track.get("by", ""))
+    return True, f"Playing: {track['title']}"
+
+
 async def _play_next_or_autoplay(uid: int, aid: str, prev_vid: str = "", chat_id: int = None, edit_msg=None, is_auto_event: bool = False):
+    gen = _AUTO_GEN.get(uid, 0)
+    target_chat = chat_id or uid
     nxt_yt = yt_mgr.pop_next(uid)
     if nxt_yt:
-        ok, m = await engine.play_yt_track(uid, nxt_yt, aid=aid)
-        if ok:
-            await _present_yt_card(uid, nxt_yt, chat_id=chat_id, edit_msg=edit_msg, by_name=nxt_yt.get("by", ""))
-            return True, f"Skipped → {nxt_yt['title']}"
-        return False, m
+        _stop_live(uid)
+        return await _play_yt_now_with_status(
+            uid, aid, nxt_yt, target_chat,
+            header="ǫᴜᴇᴜᴇ ɴᴇxᴛ" if is_auto_event else "ꜱᴋɪᴘᴘᴇᴅ",
+            by_name=nxt_yt.get("by", ""),
+        )
 
     s = await db.get_settings(uid)
     if s.get("autoplay", False):
+        _stop_live(uid)
         voices = await db.list_voices(uid)
+        was_yt = str(prev_vid or "").startswith("yt:")
+        pick_voice = False
         if voices:
-            pool = [v for v in voices if v["_id"] != prev_vid] or voices
+            if was_yt:
+                pick_voice = random.random() < 0.30
+            else:
+                pick_voice = len(voices) > 1 or random.random() < 0.50
+
+        if pick_voice and voices:
+            recent_v = set(_RECENT_VOICES.get(int(uid), []))
+            pool = [v for v in voices if v["_id"] not in recent_v and v["_id"] != prev_vid] or [v for v in voices if v["_id"] != prev_vid] or voices
             pick_v = random.choice(pool)
+            wait = await bot.send_message(
+                target_chat,
+                f"✨ <b>ᴀᴜᴛᴏᴘʟᴀʏ</b>\n✦ <b>ᴀᴛᴛᴀᴄʜɪɴɢ ᴠᴏɪᴄᴇ...</b>\n<code>{_bar_txt(45)} 45%</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            await asyncio.sleep(0.35)
+            if _AUTO_GEN.get(uid, 0) != gen:
+                await _safe_del(wait)
+                return False, "Cancelled"
+            yt_mgr.current.pop(int(uid), None)
             ok, m = await engine.play_voice(uid, pick_v, aid=aid, start_sec=0.0)
             if ok:
-                await _present_voice_card(uid, pick_v, chat_id=chat_id, edit_msg=edit_msg, by_name="AUTOPLAY")
+                _push_recent(_RECENT_VOICES, uid, pick_v["_id"], limit=max(1, min(10, len(voices) - 1)))
+                await _present_voice_card(uid, pick_v, chat_id=target_chat, edit_msg=wait, by_name="AUTOPLAY")
                 return True, f"Autoplay Voice: {pick_v['name']}"
-            return False, m
+            await _safe_del(wait)
 
-        # If no saved voice clips, try random YT song so autoplay still flows
-        q = random.choice(FALLBACK_AUTOPLAY_QUERIES)
-        res = await search_yt(q)
-        track = res[0] if isinstance(res, tuple) else res
+        cur_t = yt_mgr.get_current(uid)
+        base_title = (cur_t or {}).get("title", "")
+        wait = await bot.send_message(
+            target_chat,
+            f"✨ <b>ᴀᴜᴛᴏᴘʟᴀʏ</b>\n✦ <b>ꜱᴇᴀʀᴄʜɪɴɢ ɴᴇxᴛ ᴍᴜꜱɪᴄ...</b>\n<code>{_bar_txt(10)} 10%</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        _prog = await _make_status_cb(wait, "ᴀᴜᴛᴏᴘʟᴀʏ")
+        track, s_err = await _search_fresh_yt(uid, base_title=base_title, on_progress=_prog)
+        if _AUTO_GEN.get(uid, 0) != gen:
+            await _safe_del(wait)
+            return False, "Cancelled"
         if track:
             track["mode"] = "audio"
             track["by"] = "AUTOPLAY"
-            yt_mgr.current[int(uid)] = track
-            ok, m = await engine.play_yt_track(uid, track, aid=aid)
+            await _prog(55, "ᴅᴏᴡɴʟᴏᴀᴅɪɴɢ & ᴀᴛᴛᴀᴄʜɪɴɢ...", track["title"])
+            if "on_progress" in inspect.signature(engine.play_yt_track).parameters:
+                ok, m = await engine.play_yt_track(uid, track, aid=aid, on_progress=lambda p, l, _t=track["title"]: _prog(p, l, _t))
+            else:
+                ok, m = await engine.play_yt_track(uid, track, aid=aid)
+            if _AUTO_GEN.get(uid, 0) != gen:
+                await _safe_del(wait)
+                return False, "Cancelled"
             if ok:
-                await _present_yt_card(uid, track, chat_id=chat_id, edit_msg=edit_msg, by_name="AUTOPLAY")
+                _push_recent(_RECENT_YT, uid, track.get("vid", ""))
+                yt_mgr.current[int(uid)] = track
+                await _present_yt_card(uid, track, chat_id=target_chat, edit_msg=wait, by_name="AUTOPLAY")
                 return True, f"Autoplay: {track['title']}"
+            try:
+                await wait.edit_text(f"✨ <b>ᴀᴜᴛᴏᴘʟᴀʏ ᴇʀʀᴏʀ</b>\n<code>{_esc(m)}</code>", parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+            return False, m
+        try:
+            await wait.edit_text(f"✨ <b>ᴀᴜᴛᴏᴘʟᴀʏ</b>\n<code>{_esc(s_err)}</code>", parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
 
+    yt_mgr.current.pop(int(uid), None)
     await engine.stop_audio(uid, aid)
     _stop_live(uid)
     if edit_msg is not None and not is_auto_event:
@@ -467,46 +707,69 @@ async def _play_next_or_autoplay(uid: int, aid: str, prev_vid: str = "", chat_id
 async def _handle_track_end(uid: int, aid: str, prev_vid: str):
     if not db.is_allowed_cached(uid):
         return
-    info = LIVE_MSG.get(uid)
-    target_chat = info["chat_id"] if info else uid
-    target_msg = None
-    if info:
+    lock = _AUTO_LOCKS.setdefault(int(uid), asyncio.Lock())
+    if lock.locked():
+        return
+    sig = (aid, str(prev_vid or ""), round(float(engine.started_at.get(aid, 0.0) or 0.0), 1))
+    if _LAST_ENDED_SIG.get(int(uid)) == sig:
+        return
+    async with lock:
+        _LAST_ENDED_SIG[int(uid)] = sig
         try:
-            target_msg = await bot.get_messages(info["chat_id"], info["msg_id"])
-        except Exception:
-            target_msg = None
-    ok, _ = await _play_next_or_autoplay(uid, aid, prev_vid, chat_id=target_chat, edit_msg=target_msg, is_auto_event=True)
-    if not ok:
-        await _refresh_live_once(uid)
+            info = LIVE_MSG.get(uid)
+            target_chat = info["chat_id"] if info else uid
+            await _play_next_or_autoplay(uid, aid, prev_vid, chat_id=target_chat, edit_msg=None, is_auto_event=True)
+        except Exception as e:
+            print(f"[autoplay end err] {type(e).__name__}: {e}")
+
+
+async def _track_end_watcher():
+    while True:
+        await asyncio.sleep(2.0)
+        try:
+            for aid, is_pl in list(engine.playing.items()):
+                if not is_pl:
+                    continue
+                if engine.is_paused.get(aid) or not engine.in_vc.get(aid):
+                    continue
+                if time.monotonic() < float(engine.ignore_end_until.get(aid, 0.0) or 0.0):
+                    continue
+                uid = engine.acc_owner.get(aid)
+                if not uid or not db.is_allowed_cached(uid):
+                    continue
+                prev_vid = str(engine.current_vid.get(aid, ""))
+                dur = float(engine.duration.get(aid) or 0.0)
+                if dur <= 0 and prev_vid.startswith("yt:"):
+                    ct = yt_mgr.get_current(uid)
+                    if ct:
+                        dur = _dur_to_sec(ct.get("duration"))
+                if dur < 3.0:
+                    continue
+                pos = float(engine.get_position(aid) or 0.0)
+                if pos >= dur + 1.5:
+                    if engine.loop_mode.get(aid):
+                        if prev_vid.startswith("yt:") and engine.current_yt_track.get(aid):
+                            await engine.play_yt_track(uid, engine.current_yt_track[aid], aid=aid)
+                        elif engine.current_vdoc.get(aid):
+                            await engine.play_voice(uid, engine.current_vdoc[aid], aid=aid, start_sec=0.0)
+                        continue
+                    engine.playing[aid] = False
+                    engine.is_paused[aid] = False
+                    asyncio.create_task(_handle_track_end(uid, aid, prev_vid))
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            print(f"[end watcher err] {e}")
 
 
 async def _start_yt_track(uid: int, query: str, mode: str = "audio", chat_id: int = None, by_name: str = ""):
     mode_lbl = "ᴠɪᴅᴇᴏ" if mode == "video" else "ᴀᴜᴅɪᴏ"
     wait = await bot.send_message(
         chat_id,
-        f"✦ <b>ꜱᴇᴀʀᴄʜɪɴɢ {mode_lbl}...</b>\n<code>▱▱▱▱▱▱▱▱▱▱ 1%</code>",
+        f"✦ <b>ꜱᴇᴀʀᴄʜɪɴɢ {mode_lbl}...</b>\n<code>{_bar_txt(5)} 5%</code>",
         parse_mode=ParseMode.HTML,
     )
-    last_pct = 1
-    last_edit = 0.0
-
-    def _bar(pct: int) -> str:
-        p = max(0, min(100, int(pct)))
-        filled = p // 10
-        return ("▰" * filled) + ("▱" * (10 - filled))
-
-    async def _prog(pct: int, label: str, title: str = ""):
-        nonlocal last_pct, last_edit
-        now = asyncio.get_running_loop().time()
-        if pct < 100 and (pct == last_pct or (now - last_edit) < 0.85):
-            return
-        last_pct = pct
-        last_edit = now
-        hdr = f"♪ <b>{_esc(title)}</b>\n" if title else ""
-        try:
-            await wait.edit_text(f"{hdr}✦ <b>{_esc(label)}</b>\n<code>{_bar(pct)} {pct}%</code>", parse_mode=ParseMode.HTML)
-        except Exception:
-            pass
+    _prog = await _make_status_cb(wait, "")
 
     if "on_progress" in inspect.signature(search_yt).parameters:
         track, s_err = await search_yt(query, on_progress=lambda p, l: _prog(p, l))
@@ -520,24 +783,51 @@ async def _start_yt_track(uid: int, query: str, mode: str = "audio", chat_id: in
         return
     track["mode"] = mode
     track["by"] = by_name or await _get_user_name(uid, "Sarkar")
-    first, qpos = yt_mgr.enqueue(uid, track)
+
+    pdoc = await db.get_default_player(uid)
+    aid = pdoc["_id"] if pdoc else None
+    is_busy = bool(aid and engine.playing.get(aid))
+    if not is_busy:
+        _AUTO_GEN[uid] = _AUTO_GEN.get(uid, 0) + 1
+        yt_mgr.current[int(uid)] = track
+        first, qpos = True, 0
+    else:
+        q = yt_mgr.queues.setdefault(int(uid), [])
+        q.append(track)
+        first, qpos = False, len(q)
+
     if not first:
-        cap, mk, _ = await _build_yt_view(uid, track, status_tag=f"QUEUED #{qpos}", by_name=track["by"])
-        await wait.edit_text(cap, reply_markup=mk, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+        q = yt_mgr.get_queue(uid)
+        cap = (
+            f"📋 <b>ǫᴜᴇᴜᴇᴅ #{qpos}</b>\n\n"
+            f"<blockquote>♪ <b>{_esc(track['title'])}</b>\n"
+            f"▸ <b>ᴅᴜʀᴀᴛɪᴏɴ:</b> <code>{_esc(track.get('duration', '--:--'))}</code>\n"
+            f"▸ <i>ᴘᴇʜʟᴀ ᴛʀᴀᴄᴋ ᴋʜᴀᴛᴀᴍ ʜᴏɴᴇ ᴘᴀʀ ᴀᴜᴛᴏ-ᴘʟᴀʏ ʜᴏɢᴀ.</i></blockquote>"
+        )
+        await wait.edit_text(
+            cap,
+            reply_markup=kb.yt_queue_kb(True, bool(q), queue=q),
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
         return
 
-    await _prog(45, "ᴅᴏᴡɴʟᴏᴀᴅɪɴɢ...", track["title"])
+    gen = _AUTO_GEN.get(uid, 0)
+    await _prog(45, "ᴀᴛᴛᴀᴄʜɪɴɢ & ᴅᴏᴡɴʟᴏᴀᴅɪɴɢ...", track["title"])
     if "on_progress" in inspect.signature(engine.play_yt_track).parameters:
         ok, m = await engine.play_yt_track(uid, track, on_progress=lambda p, l, _t=track["title"]: _prog(p, l, _t))
     else:
         ok, m = await engine.play_yt_track(uid, track)
 
+    if _AUTO_GEN.get(uid, 0) != gen:
+        await _safe_del(wait)
+        return
     if not ok:
-        yt_mgr.clear(uid)
+        yt_mgr.current.pop(int(uid), None)
         await wait.edit_text(f"♪ <b>{_esc(track['title'])}</b>\n✖ <b>ᴇʀʀᴏʀ:</b> <code>{_esc(m)}</code>", reply_markup=kb.yt_kb(False), parse_mode=ParseMode.HTML)
         return
+    _push_recent(_RECENT_YT, uid, track.get("vid", ""))
     await _present_yt_card(uid, track, chat_id=chat_id, edit_msg=wait, by_name=track["by"])
-
 
 async def _render_main(cb, uid: int):
     _stop_live(uid)
@@ -653,6 +943,7 @@ async def cmd_yt_skip(_, msg):
 async def cmd_stop(_, msg):
     uid, chat_id = msg.from_user.id, msg.chat.id
     await _safe_del(msg)
+    _AUTO_GEN[uid] = _AUTO_GEN.get(uid, 0) + 1
     yt_mgr.clear(uid)
     _stop_live(uid)
     pdoc = await db.get_default_player(uid)
@@ -683,6 +974,9 @@ async def cmd_autoplay(_, msg):
     s = await db.get_settings(uid)
     nxt = not s.get("autoplay", False)
     await db.update_settings(uid, autoplay=nxt)
+    if uid in LIVE_MSG:
+        LIVE_MSG[uid]["cap_sig"] = ""
+        LIVE_MSG[uid]["bar_sig"] = None
     await _refresh_live_once(uid)
     await bot.send_message(chat_id, f"<blockquote>✨ <b>Autoplay:</b> <code>{'ON' if nxt else 'OFF'}</code></blockquote>", parse_mode=ParseMode.HTML)
 
@@ -746,7 +1040,7 @@ async def cmd_queue(_, msg):
     lines = [f"<b>Now:</b> {_esc(cur['title'])} (<code>{_esc(cur['duration'])}</code>)" if cur else "<b>Now:</b> None"]
     for i, t in enumerate(q[:12], 1):
         lines.append(f"{i}. {_esc(t['title'])} (<code>{_esc(t['duration'])}</code>)")
-    await bot.send_message(chat_id, "📋 <b>ǫᴜᴇᴜᴇ</b>\n<blockquote>" + "\n".join(lines) + "</blockquote>", reply_markup=kb.yt_queue_kb(bool(cur), bool(q)), parse_mode=ParseMode.HTML)
+    await bot.send_message(chat_id, "📋 <b>ǫᴜᴇᴜᴇ</b>\n<blockquote>" + "\n".join(lines) + "</blockquote>", reply_markup=kb.yt_queue_kb(bool(cur), bool(q), queue=q), parse_mode=ParseMode.HTML)
 
 
 @bot.on_message(ALLOWED_DM & filters.command(["follow"]))
@@ -893,6 +1187,8 @@ async def on_cb(_, cb):
         if aid and engine.current_vid.get(aid) == vid and engine.playing.get(aid) and engine.is_paused.get(aid):
             ok, m = await engine.resume_audio(uid, aid)
         else:
+            _AUTO_GEN[uid] = _AUTO_GEN.get(uid, 0) + 1
+            yt_mgr.current.pop(int(uid), None)
             ok, m = await engine.play_voice(uid, v, start_sec=0.0)
         await _toast(cb, m.splitlines()[0])
         await _present_voice_card(uid, v, chat_id=cb.message.chat.id, edit_msg=cb.message, force_thumb=False, status_tag="" if ok else "ERROR")
@@ -927,7 +1223,11 @@ async def on_cb(_, cb):
             on = engine.toggle_loop(uid, pdoc["_id"])
             await _toast(cb, f"Loop: {'ON' if on else 'OFF'}")
         if v:
-            await _refresh_live_once(uid)
+            cap, mk, _ = await _build_voice_view(uid, v)
+            await _update_markup_keep_media(cb.message, mk, caption=cap)
+            if uid in LIVE_MSG and LIVE_MSG[uid]["msg_id"] == cb.message.id:
+                LIVE_MSG[uid]["cap_sig"] = cap
+                LIVE_MSG[uid]["bar_sig"] = None
     elif data.startswith("p:autoplay:"):
         v = await db.get_voice(uid, data.split(":")[2])
         s = await db.get_settings(uid)
@@ -935,9 +1235,13 @@ async def on_cb(_, cb):
         await db.update_settings(uid, autoplay=nxt)
         await _toast(cb, f"Autoplay: {'ON' if nxt else 'OFF'}")
         if v:
-            await _present_voice_card(uid, v, chat_id=cb.message.chat.id, edit_msg=cb.message, force_thumb=False, start_ticker=False)
-            await _refresh_live_once(uid)
+            cap, mk, _ = await _build_voice_view(uid, v)
+            await _update_markup_keep_media(cb.message, mk, caption=cap)
+            if uid in LIVE_MSG and LIVE_MSG[uid]["msg_id"] == cb.message.id:
+                LIVE_MSG[uid]["cap_sig"] = cap
+                LIVE_MSG[uid]["bar_sig"] = None
     elif data.startswith("p:stop:"):
+        _AUTO_GEN[uid] = _AUTO_GEN.get(uid, 0) + 1
         v = await db.get_voice(uid, data.split(":")[2])
         pdoc = await db.get_default_player(uid)
         m = (await engine.stop_audio(uid, pdoc["_id"]))[1] if pdoc else "VC Joiner Account nahi hai."
@@ -996,16 +1300,26 @@ async def on_cb(_, cb):
         if pdoc:
             on = engine.toggle_loop(uid, pdoc["_id"])
             await _toast(cb, f"Loop: {'ON' if on else 'OFF'}")
-        await _refresh_live_once(uid)
+        cur = yt_mgr.get_current(uid)
+        if cur:
+            cap, mk, _ = await _build_yt_view(uid, cur)
+            await _update_markup_keep_media(cb.message, mk, caption=cap)
+            if uid in LIVE_MSG and LIVE_MSG[uid]["msg_id"] == cb.message.id:
+                LIVE_MSG[uid]["cap_sig"] = cap
+                LIVE_MSG[uid]["bar_sig"] = None
     elif data == "yt:autoplay":
         s = await db.get_settings(uid)
         nxt = not s.get("autoplay", False)
         await db.update_settings(uid, autoplay=nxt)
         await _toast(cb, f"Autoplay: {'ON' if nxt else 'OFF'}")
-        await _refresh_live_once(uid)
         cur = yt_mgr.get_current(uid)
-        if not cur:
-            cap, mk, _ = await _build_yt_view(uid, None)
+        cap, mk, _ = await _build_yt_view(uid, cur)
+        if cur:
+            await _update_markup_keep_media(cb.message, mk, caption=cap)
+            if uid in LIVE_MSG and LIVE_MSG[uid]["msg_id"] == cb.message.id:
+                LIVE_MSG[uid]["cap_sig"] = cap
+                LIVE_MSG[uid]["bar_sig"] = None
+        else:
             await _edit_card_cb(cb, cap, mk)
     elif data == "yt:skip":
         pdoc = await db.get_default_player(uid)
@@ -1016,6 +1330,7 @@ async def on_cb(_, cb):
         _, m = await _play_next_or_autoplay(uid, pdoc["_id"], prev, chat_id=cb.message.chat.id, edit_msg=cb.message)
         await _toast(cb, m)
     elif data == "yt:stop":
+        _AUTO_GEN[uid] = _AUTO_GEN.get(uid, 0) + 1
         pdoc = await db.get_default_player(uid)
         yt_mgr.clear(uid)
         _stop_live(uid)
@@ -1037,6 +1352,18 @@ async def on_cb(_, cb):
         else:
             cap, mk, _ = await _build_yt_view(uid, None)
             await _edit_card_cb(cb, cap, mk)
+    elif data.startswith("yt:qplay:"):
+        idx = int(data.split(":")[2])
+        pdoc = await db.get_default_player(uid)
+        q = yt_mgr.queues.get(int(uid)) or []
+        if not pdoc or idx < 0 or idx >= len(q):
+            await _toast(cb, "Track nahi mila.")
+            return
+        _AUTO_GEN[uid] = _AUTO_GEN.get(uid, 0) + 1
+        pick = q.pop(idx)
+        _stop_live(uid)
+        await _toast(cb, f"Playing: {pick['title'][:30]}")
+        await _play_yt_now_with_status(uid, pdoc["_id"], pick, cb.message.chat.id, header="ǫᴜᴇᴜᴇ ᴘʟᴀʏ", by_name=pick.get("by", ""))
     elif data == "yt:queue":
         _stop_live(uid)
         cur = yt_mgr.get_current(uid)
@@ -1044,7 +1371,7 @@ async def on_cb(_, cb):
         lines = [f"<b>Now:</b> {_esc(cur['title'])} (<code>{_esc(cur['duration'])}</code>)" if cur else "<b>Now:</b> None"]
         for i, t in enumerate(q[:12], 1):
             lines.append(f"{i}. {_esc(t['title'])} (<code>{_esc(t['duration'])}</code>)")
-        await _edit_card_cb(cb, "📋 <b>ǫᴜᴇᴜᴇ</b>\n<blockquote>" + "\n".join(lines) + "</blockquote>", kb.yt_queue_kb(bool(cur), bool(q)))
+        await _edit_card_cb(cb, "📋 <b>ǫᴜᴇᴜᴇ</b>\n<blockquote>" + "\n".join(lines) + "</blockquote>", kb.yt_queue_kb(bool(cur), bool(q), queue=q))
 
     # --- Accounts & Settings ---
     elif data in ("acc:add_pl", "acc:add_tr"):
@@ -1103,6 +1430,7 @@ async def on_cb(_, cb):
         else:
             await bot.send_message(cb.message.chat.id, _esc(m))
     elif data == "vc:stop":
+        _AUTO_GEN[uid] = _AUTO_GEN.get(uid, 0) + 1
         yt_mgr.clear(uid)
         _stop_live(uid)
         pdoc = await db.get_default_player(uid)
@@ -1400,6 +1728,7 @@ async def main():
     engine.on_track_end = _handle_track_end
     await engine.load_all_accounts()
     watcher = asyncio.create_task(engine.auto_follow_loop())
+    end_watcher = asyncio.create_task(_track_end_watcher())
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -1416,6 +1745,7 @@ async def main():
         for t in list(LIVE_TASKS.values()):
             t.cancel()
         watcher.cancel()
+        end_watcher.cancel()
         await engine.stop_all()
         await bot.stop()
 
@@ -1678,7 +2008,7 @@ async def on_cb(_, cb):
         lines = [f"<b>Now:</b> {_esc(cur['title'])} (<code>{_esc(cur['duration'])}</code>)" if cur else "<b>Now:</b> None"]
         for i, t in enumerate(q[:12], 1):
             lines.append(f"{i}. {_esc(t['title'])} (<code>{_esc(t['duration'])}</code>)")
-        await _edit_card_cb(cb, "📋 <b>ǫᴜᴇᴜᴇ</b>\n<blockquote>" + "\n".join(lines) + "</blockquote>", kb.yt_queue_kb(bool(cur), bool(q)))
+        await _edit_card_cb(cb, "📋 <b>ǫᴜᴇᴜᴇ</b>\n<blockquote>" + "\n".join(lines) + "</blockquote>", kb.yt_queue_kb(bool(cur), bool(q), queue=q))
 
     # --- Accounts & Settings ---
     elif data in ("acc:add_pl", "acc:add_tr"):

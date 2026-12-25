@@ -139,15 +139,27 @@ def yt_kb(running=False, paused=False, pos=0, dur=0, loop_on=False, autoplay_on=
     ])
 
 
-def yt_queue_kb(has_current=False, has_queue=False):
+def yt_queue_kb(has_current=False, has_queue=False, queue=None):
     rows = []
-    if has_queue:
-        rows.append([btn("🗑️ CLEAR QUEUE", "yt:clear_q", style="danger"), btn("⏭️ SKIP", "yt:skip", style="success")])
+    q_list = list(queue or [])
+    if q_list:
+        buf = []
+        for i, t in enumerate(q_list[:9], 1):
+            nm = str((t or {}).get("title") or "track")[:8]
+            buf.append(btn(f"▸ {i}·{nm}", f"yt:qplay:{i-1}", style="success"))
+            if len(buf) == 3:
+                rows.append(buf)
+                buf = []
+        if buf:
+            rows.append(buf)
+    if has_queue or q_list:
+        rows.append([btn("× clear q", "yt:clear_q", style="danger"), btn("⏭ skip", "yt:skip", style="success")])
+    nav_row = []
     if has_current:
-        rows.append([btn("◀️ PLAYER", "yt:back_player", style="primary")])
-    rows.append([btn("🏠 MENU", "nav:main", style="primary")])
+        nav_row.append(btn("‹ player", "yt:back_player", style="primary"))
+    nav_row.append(btn("⌂ menu", "nav:main"))
+    rows.append(nav_row)
     return InlineKeyboardMarkup(rows)
-
 
 def voices_kb(voices, page, per_page, delete_mode=False):
     rows = []
