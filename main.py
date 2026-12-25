@@ -829,13 +829,72 @@ async def _start_yt_track(uid: int, query: str, mode: str = "audio", chat_id: in
     _push_recent(_RECENT_YT, uid, track.get("vid", ""))
     await _present_yt_card(uid, track, chat_id=chat_id, edit_msg=wait, by_name=track["by"])
 
+
+# === ULTRA-FAST /START CACHE ===
+_WELCOME_IMG_CACHE = {}
+_WELCOME_FID_CACHE = {}
+
+
+async def _fast_welcome_media(uid: int, fn: str):
+    key = (int(uid), str(fn or "User")[:24])
+    fid = _WELCOME_FID_CACHE.get(key)
+    if fid:
+        return fid, True
+    path = _WELCOME_IMG_CACHE.get(key)
+    if path and os.path.isfile(path):
+        return path, False
+    path = await _make_welcome_thumb(uid, fn)
+    if path:
+        _WELCOME_IMG_CACHE[key] = path
+    return path, False
+
+
+async def _send_start_fast(chat_id: int, uid: int, fn: str, is_owner: bool):
+    s, cap, media_info = await asyncio.gather(
+        db.get_settings(uid),
+        _welcome_caption(uid, fn),
+        _fast_welcome_media(uid, fn),
+    )
+    media, is_fid = media_info
+    mk = kb.main_kb(s, is_owner=is_owner)
+    if media:
+        sent = await bot.send_photo(
+            chat_id,
+            media,
+            caption=cap,
+            reply_markup=mk,
+            parse_mode=ParseMode.HTML,
+        )
+        if not is_fid and getattr(sent, "photo", None) and getattr(sent.photo, "file_id", None):
+            _WELCOME_FID_CACHE[(int(uid), str(fn or "User")[:24])] = sent.photo.file_id
+        return sent
+    return await bot.send_message(
+        chat_id,
+        cap,
+        reply_markup=mk,
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+    )
+
+
 async def _render_main(cb, uid: int):
     _stop_live(uid)
-    s = await db.get_settings(uid)
     fn = cb.from_user.first_name or "User"
-    cap = await _welcome_caption(uid, fn)
-    w_img = await _make_welcome_thumb(uid, fn)
-    await _edit_card_cb(cb, cap, kb.main_kb(s, is_owner=(uid == int(OWNER_ID))), photo_path=w_img, replace_photo=True)
+    s, cap, media_info = await asyncio.gather(
+        db.get_settings(uid),
+        _welcome_caption(uid, fn),
+        _fast_welcome_media(uid, fn),
+    )
+    media, is_fid = media_info
+    mk = kb.main_kb(s, is_owner=(uid == int(OWNER_ID)))
+    if is_fid:
+        try:
+            await cb.message.delete()
+        except Exception:
+            pass
+        await bot.send_photo(cb.message.chat.id, media, caption=cap, reply_markup=mk, parse_mode=ParseMode.HTML)
+        return
+    await _edit_card_cb(cb, cap, mk, photo_path=media, replace_photo=True)
 
 
 async def _render_voices(cb, uid: int):
@@ -872,15 +931,12 @@ async def _safe_del(msg):
 @bot.on_message(ALLOWED_DM & filters.command(["start", "panel", "menu"]))
 async def cmd_start(_, msg):
     uid = msg.from_user.id
-    _stop_live(uid)
-    STATE.pop(uid, None)
-    _ui(uid)["del_mode"] = False
     fn = msg.from_user.first_name or "User"
-    s = await db.get_settings(uid)
-    cap = await _welcome_caption(uid, fn)
-    w_img = await _make_welcome_thumb(uid, fn)
-    await _send_card(msg.chat.id, cap, kb.main_kb(s, is_owner=(uid == int(OWNER_ID))), photo_path=w_img)
-
+    is_owner = (uid == int(OWNER_ID))
+    asyncio.create_task(_safe_del(msg))
+    STATE.pop(uid, None)
+    _stop_live(uid)
+    await _send_start_fast(msg.chat.id, uid, fn, is_owner)
 
 @bot.on_message(ALLOWED_DM & filters.command(["play", "vplay"]))
 async def cmd_yt_play(_, msg):
