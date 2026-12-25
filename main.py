@@ -1392,6 +1392,8 @@ async def main():
     await db.migrate_legacy_to_owner()
     await db.load_admins_cache()
     await bot.start()
+    import bot_api_ui
+    bot_api_ui.enable_raw_bot_api(bot)
     await _setup_bot_menu()
     engine.set_bot(bot)
     engine.on_track_change = lambda u: asyncio.create_task(_refresh_live_once(u))
