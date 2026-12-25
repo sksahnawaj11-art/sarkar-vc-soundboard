@@ -9,21 +9,24 @@ except Exception:
 _BTN_PARAMS = set(inspect.signature(InlineKeyboardButton.__init__).parameters.keys())
 
 
-def btn(text, data=None, url=None, style=None):
+MENU_COLORS = False  # True karne par /start aur menus par colors wapas aa jayenge
+
+
+def btn(text, data=None, url=None, style=None, keep_style=False):
     kw = {}
     if data is not None:
         kw["callback_data"] = data
     if url is not None:
         kw["url"] = url
-    if style and "style" in _BTN_PARAMS:
-        mapped = getattr(_BTN_STYLE, style.upper(), None) if _BTN_STYLE is not None else None
-        kw["style"] = mapped if mapped is not None else style
+    use_style = style if (keep_style or MENU_COLORS) else None
+    if use_style and "style" in _BTN_PARAMS:
+        mapped = getattr(_BTN_STYLE, use_style.upper(), None) if _BTN_STYLE is not None else None
+        kw["style"] = mapped if mapped is not None else use_style
     try:
         return InlineKeyboardButton(text, **kw)
     except TypeError:
         kw.pop("style", None)
         return InlineKeyboardButton(text, **kw)
-
 
 def fmt_time(sec):
     s = max(0, int(sec or 0))
@@ -73,17 +76,17 @@ def cancel_kb(back_data="nav:main"):
 def player_kb(vid, pos=0, dur=0, loop_on=False, autoplay_on=False):
     bar = make_progress_bar(pos, dur, width=9)
     return InlineKeyboardMarkup([
-        [btn(bar, f"p:bar:{vid}", style="danger")],
+        [btn(bar, f"p:bar:{vid}", style="danger", keep_style=True)],
         [
-            btn("⇄", f"p:replay:{vid}", style="success"),
+            btn("⇄", f"p:replay:{vid}", style="success", keep_style=True),
             btn("⏸", f"p:pause:{vid}"),
-            btn("▶", f"p:play:{vid}", style="primary"),
+            btn("▶", f"p:play:{vid}", style="primary", keep_style=True),
             btn("⏭", f"p:skip:{vid}"),
         ],
         [
             btn("⛔ ×", f"p:stop:{vid}"),
-            btn(f"↻ ({'On' if loop_on else 'Off'})", f"p:loop:{vid}", style="primary"),
-            btn(f"✨ AUTO ({'On' if autoplay_on else 'Off'})", f"p:autoplay:{vid}", style="success" if autoplay_on else None),
+            btn(f"↻ ({'On' if loop_on else 'Off'})", f"p:loop:{vid}", style="primary", keep_style=True),
+            btn(f"✨ AUTO ({'On' if autoplay_on else 'Off'})", f"p:autoplay:{vid}"),
         ],
     ])
 
@@ -95,24 +98,24 @@ def yt_kb(running=False, paused=False, pos=0, dur=0, loop_on=False, autoplay_on=
     if running:
         bar = make_progress_bar(pos, dur, width=9)
         return InlineKeyboardMarkup([
-            [btn(bar, "yt:bar", style="danger")],
+            [btn(bar, "yt:bar", style="danger", keep_style=True)],
             [
-                btn("⇄", "yt:replay", style="success"),
+                btn("⇄", "yt:replay", style="success", keep_style=True),
                 btn("⏸", "yt:pause"),
-                btn("▶", "yt:play", style="primary"),
+                btn("▶", "yt:play", style="primary", keep_style=True),
                 btn("⏭", "yt:skip"),
             ],
             [
                 btn("⛔ ×", "yt:stop"),
-                btn(f"↻ ({'On' if loop_on else 'Off'})", "yt:loop", style="primary"),
-                btn(f"✨ AUTO ({'On' if autoplay_on else 'Off'})", "yt:autoplay", style="success" if autoplay_on else None),
+                btn(f"↻ ({'On' if loop_on else 'Off'})", "yt:loop", style="primary", keep_style=True),
+                btn(f"✨ AUTO ({'On' if autoplay_on else 'Off'})", "yt:autoplay"),
             ],
         ])
     return InlineKeyboardMarkup([
         [
             btn("⏭", "yt:skip"),
             btn("⛔ ×", "yt:stop"),
-            btn(f"✨ AUTO ({'On' if autoplay_on else 'Off'})", "yt:autoplay", style="success" if autoplay_on else None),
+            btn(f"✨ AUTO ({'On' if autoplay_on else 'Off'})", "yt:autoplay"),
         ],
     ])
 
