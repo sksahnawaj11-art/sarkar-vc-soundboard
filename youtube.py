@@ -1,199 +1,370 @@
+# -----------------------------------------------
+# 🔸 Sarkar_music Project
+# 🔹 Developed & Maintained by: Sarkar (https://github.com/Simple-Boy-1k)
+# 💬 Telegram: @Sarkar_owner1k (https://t.me/Sarkar_owner1k)
+# 📅 Copyright © 2026 – All Rights Reserved
+#
+# 📖 License:
+# This source code is open for educational and non-commercial use ONLY.
+# You are required to retain this credit in all copies or substantial portions of this file.
+# Commercial use, redistribution, or removal of this notice is strictly prohibited
+# without prior written permission from the author.
+#
+# ❤️ Made with dedication and love by @Sarkar_owner1k | Simple-Boy-1k
+# -----------------------------------------------
 import asyncio
 import os
 import re
+from typing import Union
+import yt_dlp
+from pyrogram.enums import MessageEntityType
+from pyrogram.types import Message
+from youtubesearchpython.__future__ import VideosSearch, Playlist
 import aiohttp
 
-SHRUTI_API_URL = os.environ.get("SHRUTI_API_URL", "https://api.shrutibots.in").rstrip("/")
-SHRUTI_API_KEY = os.environ.get("SHRUTI_API_KEY", "ShrutiBotsliY6k1MDfhIDFM1HJFys")
-YT_DIR = "downloads"
+API_URL = os.environ.get("SHRUTI_API_URL", "https://api.shrutibots.in")
+
+API_KEY = os.environ.get("SHRUTI_API_KEY", "ShrutiBotsliY6k1MDfhIDFM1HJFys")
+
+DOWNLOAD_DIR = "downloads"
+CACHE_CHANNEL = int(os.environ.get("CACHE_CHANNEL", "-1003932573662"))
 
 
-def _extract_video_id(query_or_url: str) -> str:
-    s = (query_or_url or "").strip()
-    m = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", s)
-    if m:
-        return m.group(1)
-    if re.fullmatch(r"[A-Za-z0-9_-]{11}", s):
-        return s
-    return ""
+def time_to_seconds(time):
+    stringt = str(time)
+    return sum(int(x) * 60 ** i for i, x in enumerate(reversed(stringt.split(":"))))
 
 
-def _fmt_dur(sec):
+async def _get_cache_channel():
+    if CACHE_CHANNEL != 0:
+        return CACHE_CHANNEL
+    import config
+    return config.LOGGER_ID
+
+
+async def _upload_to_cache(video_id: str, media_type: str, file_path: str):
     try:
-        s = int(float(sec or 0))
-        if s <= 0:
-            return "--:--"
-        m, r = divmod(s, 60)
-        return f"{m}:{r:02d}"
-    except Exception:
-        return "--:--"
+        from Sarkar_music import app
+        from Sarkar_music.core.mongo import mongodb
 
+        cache_col = mongodb.yt_cache
+        channel_id = await _get_cache_channel()
 
-def _search_ytdlp_sync(target: str):
-    try:
-        import yt_dlp
-        opts = {"quiet": True, "no_warnings": True, "skip_download": True, "extract_flat": True}
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(target, download=False)
-        if not info:
-            return None
-        if "entries" in info and info["entries"]:
-            entry = next((e for e in info["entries"] if e), None)
+        if media_type == "audio":
+            sent = await app.send_audio(
+                chat_id=channel_id,
+                audio=file_path,
+                caption=f"🎵 Cached Audio\nID: `{video_id}`",
+            )
         else:
-            entry = info
-        if not entry:
+            sent = await app.send_video(
+                chat_id=channel_id,
+                video=file_path,
+                caption=f"🎬 Cached Video\nID: `{video_id}`",
+            )
+
+        if sent:
+            await cache_col.update_one(
+                {"video_id": video_id, "type": media_type},
+                {"$set": {"chat_id": channel_id, "message_id": sent.id}},
+                upsert=True,
+            )
+    except Exception:
+        pass
+
+
+async def _download_from_cache(video_id: str, media_type: str, file_path: str):
+    try:
+        from Sarkar_music import app
+        from Sarkar_music.core.mongo import mongodb
+
+        cache_col = mongodb.yt_cache
+        data = await cache_col.find_one({"video_id": video_id, "type": media_type})
+        if not data:
             return None
-        vid = entry.get("id") or _extract_video_id(target)
-        if not vid:
+
+        msg = await app.get_messages(data["chat_id"], data["message_id"])
+        if not msg or msg.empty:
+            await cache_col.delete_one({"video_id": video_id, "type": media_type})
             return None
-        return {
-            "vid": vid,
-            "title": (entry.get("title") or target)[:80],
-            "duration": _fmt_dur(entry.get("duration")),
-            "url": entry.get("webpage_url") or entry.get("url") or f"https://www.youtube.com/watch?v={vid}",
-        }
+
+        downloaded = await app.download_media(msg, file_name=file_path)
+        if downloaded and os.path.exists(downloaded) and os.path.getsize(downloaded) > 0:
+            return downloaded
+        return None
     except Exception:
         return None
 
 
-async def search_yt(query: str, on_progress=None):
-    q = (query or "").strip()
-    if not q:
-        return None, "Query khali hai."
-    if on_progress:
-        await on_progress(15, "Searching YouTube...")
-    vid = _extract_video_id(q)
-    target = f"https://www.youtube.com/watch?v={vid}" if vid else q
+async def download_song(link: str) -> str:
+    video_id = link.split("v=")[-1].split("&")[0] if "v=" in link else link
+    if not video_id or len(video_id) < 3:
+        return None
 
-    track = None
-    try:
-        from youtubesearchpython.__future__ import VideosSearch
-        vs = VideosSearch(target, limit=1)
-        data = await asyncio.wait_for(vs.next(), timeout=12)
-        items = (data or {}).get("result") or []
-        if items:
-            r = items[0]
-            rid = r.get("id") or vid
-            track = {
-                "vid": rid,
-                "title": (r.get("title") or q)[:80],
-                "duration": r.get("duration") or "--:--",
-                "url": r.get("link") or f"https://www.youtube.com/watch?v={rid}",
-            }
-    except Exception:
-        track = None
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    file_path = os.path.join(DOWNLOAD_DIR, f"{video_id}.mp3")
+    if os.path.exists(file_path) and os.path.getsize(file_path) > 0:
+        return file_path
 
-    if not track:
-        if on_progress:
-            await on_progress(30, "Fallback search...")
-        yt_target = f"https://www.youtube.com/watch?v={vid}" if vid else f"ytsearch1:{q}"
-        track = await asyncio.to_thread(_search_ytdlp_sync, yt_target)
+    # 1. Pehle MongoDB + Telegram Channel Cache check karo (0 API call)
+    cached_file = await _download_from_cache(video_id, "audio", file_path)
+    if cached_file:
+        return cached_file
 
-    if not track and vid:
-        track = {"vid": vid, "title": vid, "duration": "--:--", "url": f"https://www.youtube.com/watch?v={vid}"}
-
-    if not track:
-        return None, "YouTube par gaana nahi mila."
-    if on_progress:
-        await on_progress(40, "Found track...")
-    return track, ""
-
-
-async def download_shruti_media(video_id: str, media_type: str = "audio", on_progress=None):
-    mtype = "video" if media_type == "video" else "audio"
-    vid = _extract_video_id(video_id) or (video_id or "").strip()
-    if not vid:
-        return None, "Invalid video ID"
-    ext = "mp4" if mtype == "video" else "mp3"
-    os.makedirs(YT_DIR, exist_ok=True)
-    out_path = os.path.join(YT_DIR, f"{vid}.{ext}")
-    if os.path.exists(out_path) and os.path.getsize(out_path) > 1024:
-        if on_progress:
-            await on_progress(95, "Cached audio ready...")
-        return out_path, ""
-
-    timeout_sec = 600 if mtype == "video" else 240
-    total_bytes = 0
-    written = 0
-    last_pct = 40
+    # 2. Cache mein nahi mila toh API se download karo aur background mein save kar do
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(
-                f"{SHRUTI_API_URL}/download",
-                params={"url": vid, "type": mtype, "api_key": SHRUTI_API_KEY},
-                timeout=aiohttp.ClientTimeout(total=timeout_sec),
+                f"{API_URL}/download",
+                params={"url": video_id, "type": "audio", "api_key": API_KEY},
+                timeout=aiohttp.ClientTimeout(total=300),
             ) as resp:
                 if resp.status != 200:
-                    body = (await resp.text())[:120]
-                    return None, f"Shruti API HTTP {resp.status}: {body}"
-                ctype = (resp.headers.get("Content-Type") or "").lower()
-                if "application/json" in ctype or "text/html" in ctype:
-                    body = (await resp.text())[:160]
-                    return None, f"API error response: {body}"
-                total_bytes = int(resp.headers.get("Content-Length") or 0)
-                with open(out_path, "wb") as f:
+                    return None
+                with open(file_path, "wb") as f:
                     async for chunk in resp.content.iter_chunked(131072):
                         f.write(chunk)
-                        written += len(chunk)
-                        if on_progress:
-                            if total_bytes > 0:
-                                pct = 45 + int(min(1.0, written / total_bytes) * 50)
-                            else:
-                                pct = min(90, last_pct + 5)
-                            if pct - last_pct >= 5:
-                                last_pct = pct
-                                await on_progress(pct, "Downloading from Shruti API...")
-        if os.path.exists(out_path) and os.path.getsize(out_path) > 1024:
-            if on_progress:
-                await on_progress(96, "Preparing VC stream...")
-            return out_path, ""
-        try:
-            os.remove(out_path)
-        except Exception:
-            pass
-        return None, "Empty/invalid media file from API"
-    except asyncio.TimeoutError:
-        return None, "Shruti API timeout"
-    except Exception as e:
-        if os.path.exists(out_path):
+        if os.path.exists(file_path) and os.path.getsize(file_path) > 0:
+            asyncio.create_task(_upload_to_cache(video_id, "audio", file_path))
+            return file_path
+        return None
+    except Exception:
+        if os.path.exists(file_path):
             try:
-                os.remove(out_path)
+                os.remove(file_path)
             except Exception:
                 pass
-        return None, f"{type(e).__name__}: {e}"
-
-
-class YTQueueManager:
-    def __init__(self):
-        self.queues = {}
-        self.current = {}
-
-    def enqueue(self, uid: int, track: dict):
-        uid = int(uid)
-        q = self.queues.setdefault(uid, [])
-        if uid not in self.current:
-            self.current[uid] = track
-            return True, 0
-        q.append(track)
-        return False, len(q)
-
-    def get_current(self, uid: int):
-        return self.current.get(int(uid))
-
-    def get_queue(self, uid: int):
-        return list(self.queues.get(int(uid), []))
-
-    def pop_next(self, uid: int):
-        uid = int(uid)
-        q = self.queues.get(uid) or []
-        if q:
-            nxt = q.pop(0)
-            self.current[uid] = nxt
-            return nxt
-        self.current.pop(uid, None)
         return None
 
-    def clear(self, uid: int):
-        uid = int(uid)
-        self.queues.pop(uid, None)
-        self.current.pop(uid, None)
+
+async def download_video(link: str) -> str:
+    video_id = link.split("v=")[-1].split("&")[0] if "v=" in link else link
+    if not video_id or len(video_id) < 3:
+        return None
+
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    file_path = os.path.join(DOWNLOAD_DIR, f"{video_id}.mp4")
+    if os.path.exists(file_path) and os.path.getsize(file_path) > 0:
+        return file_path
+
+    # 1. Pehle MongoDB + Telegram Channel Cache check karo (0 API call)
+    cached_file = await _download_from_cache(video_id, "video", file_path)
+    if cached_file:
+        return cached_file
+
+    # 2. Cache mein nahi mila toh API se download karo aur background mein save kar do
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                f"{API_URL}/download",
+                params={"url": video_id, "type": "video", "api_key": API_KEY},
+                timeout=aiohttp.ClientTimeout(total=600),
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                with open(file_path, "wb") as f:
+                    async for chunk in resp.content.iter_chunked(131072):
+                        f.write(chunk)
+        if os.path.exists(file_path) and os.path.getsize(file_path) > 0:
+            asyncio.create_task(_upload_to_cache(video_id, "video", file_path))
+            return file_path
+        return None
+    except Exception:
+        if os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+            except Exception:
+                pass
+        return None
+
+
+class YouTubeAPI:
+    def __init__(self):
+        self.base = "https://www.youtube.com/watch?v="
+        self.regex = r"(?:youtube\.com|youtu\.be)"
+        self.status = "https://www.youtube.com/oembed?url="
+        self.listbase = "https://youtube.com/playlist?list="
+        self.reg = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+
+    async def exists(self, link: str, videoid: Union[bool, str] = None):
+        if videoid:
+            link = self.base + link
+        return bool(re.search(self.regex, link))
+
+    async def url(self, message_1: Message) -> Union[str, None]:
+        messages = [message_1]
+        if message_1.reply_to_message:
+            messages.append(message_1.reply_to_message)
+        for message in messages:
+            if message.entities:
+                for entity in message.entities:
+                    if entity.type == MessageEntityType.URL:
+                        text = message.text or message.caption
+                        return text[entity.offset: entity.offset + entity.length]
+            elif message.caption_entities:
+                for entity in message.caption_entities:
+                    if entity.type == MessageEntityType.TEXT_LINK:
+                        return entity.url
+        return None
+
+    async def details(self, link: str, videoid: Union[bool, str] = None):
+        if videoid:
+            link = self.base + link
+        if "&" in link:
+            link = link.split("&")[0]
+        results = VideosSearch(link, limit=1)
+        for result in (await results.next())["result"]:
+            title = result["title"]
+            duration_min = result["duration"]
+            thumbnail = result["thumbnails"][0]["url"].split("?")[0]
+            vidid = result["id"]
+            duration_sec = int(time_to_seconds(duration_min)) if duration_min else 0
+        return title, duration_min, duration_sec, thumbnail, vidid
+
+    async def title(self, link: str, videoid: Union[bool, str] = None):
+        if videoid:
+            link = self.base + link
+        if "&" in link:
+            link = link.split("&")[0]
+        results = VideosSearch(link, limit=1)
+        for result in (await results.next())["result"]:
+            return result["title"]
+
+    async def duration(self, link: str, videoid: Union[bool, str] = None):
+        if videoid:
+            link = self.base + link
+        if "&" in link:
+            link = link.split("&")[0]
+        results = VideosSearch(link, limit=1)
+        for result in (await results.next())["result"]:
+            return result["duration"]
+
+    async def thumbnail(self, link: str, videoid: Union[bool, str] = None):
+        if videoid:
+            link = self.base + link
+        if "&" in link:
+            link = link.split("&")[0]
+        results = VideosSearch(link, limit=1)
+        for result in (await results.next())["result"]:
+            return result["thumbnails"][0]["url"].split("?")[0]
+
+    async def video(self, link: str, videoid: Union[bool, str] = None):
+        if videoid:
+            link = self.base + link
+        if "&" in link:
+            link = link.split("&")[0]
+        try:
+            downloaded_file = await download_video(link)
+            if downloaded_file:
+                return 1, downloaded_file
+            return 0, "Video download failed"
+        except Exception as e:
+            return 0, f"Video download error: {e}"
+
+    async def playlist(self, link, limit, user_id, videoid: Union[bool, str] = None):
+        if videoid:
+            link = self.listbase + link
+        if "&" in link:
+            link = link.split("&")[0]
+        try:
+            plist = await Playlist.get(link)
+        except Exception:
+            return []
+        videos = plist.get("videos") or []
+        ids = []
+        for data in videos[:limit]:
+            if not data:
+                continue
+            vid = data.get("id")
+            if not vid:
+                continue
+            ids.append(vid)
+        return ids
+
+    async def track(self, link: str, videoid: Union[bool, str] = None):
+        if videoid:
+            link = self.base + link
+        if "&" in link:
+            link = link.split("&")[0]
+        results = VideosSearch(link, limit=1)
+        for result in (await results.next())["result"]:
+            title = result["title"]
+            duration_min = result["duration"]
+            vidid = result["id"]
+            yturl = result["link"]
+            thumbnail = result["thumbnails"][0]["url"].split("?")[0]
+        track_details = {
+            "title": title,
+            "link": yturl,
+            "vidid": vidid,
+            "duration_min": duration_min,
+            "thumb": thumbnail,
+        }
+        return track_details, vidid
+
+    async def formats(self, link: str, videoid: Union[bool, str] = None):
+        if videoid:
+            link = self.base + link
+        if "&" in link:
+            link = link.split("&")[0]
+        ytdl_opts = {"quiet": True}
+        ydl = yt_dlp.YoutubeDL(ytdl_opts)
+        with ydl:
+            formats_available = []
+            r = ydl.extract_info(link, download=False)
+            for format in r["formats"]:
+                try:
+                    if "dash" not in str(format["format"]).lower():
+                        formats_available.append(
+                            {
+                                "format": format["format"],
+                                "filesize": format.get("filesize"),
+                                "format_id": format["format_id"],
+                                "ext": format["ext"],
+                                "format_note": format["format_note"],
+                                "yturl": link,
+                            }
+                        )
+                except Exception:
+                    continue
+        return formats_available, link
+
+    async def slider(self, link: str, query_type: int, videoid: Union[bool, str] = None):
+        if videoid:
+            link = self.base + link
+        if "&" in link:
+            link = link.split("&")[0]
+        a = VideosSearch(link, limit=10)
+        result = (await a.next()).get("result")
+        title = result[query_type]["title"]
+        duration_min = result[query_type]["duration"]
+        vidid = result[query_type]["id"]
+        thumbnail = result[query_type]["thumbnails"][0]["url"].split("?")[0]
+        return title, duration_min, thumbnail, vidid
+
+    async def download(
+        self,
+        link: str,
+        mystic,
+        video: Union[bool, str] = None,
+        videoid: Union[bool, str] = None,
+        songaudio: Union[bool, str] = None,
+        songvideo: Union[bool, str] = None,
+        format_id: Union[bool, str] = None,
+        title: Union[bool, str] = None,
+    ) -> str:
+        if videoid:
+            link = self.base + link
+        try:
+            if video:
+                downloaded_file = await download_video(link)
+            else:
+                downloaded_file = await download_song(link)
+            if downloaded_file:
+                return downloaded_file, True
+            return None, False
+        except Exception:
+            return None, False
+
+
+YouTube = YouTubeAPI()
