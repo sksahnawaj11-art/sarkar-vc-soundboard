@@ -184,3 +184,21 @@ def admins_kb(admins):
         ])
     rows.append([btn("Back", "nav:main", style="primary")])
     return InlineKeyboardMarkup(rows)
+
+def yt_kb(running=False, paused=False, pos=0, dur=0):
+    rows = []
+    if running:
+        bar = make_progress_bar(pos, dur, width=10)
+        rows.append([btn(bar, "yt:bar", style="danger")])
+        rows.append([
+            btn("▷ Resume" if paused else "II Pause", "yt:toggle_pause", style="primary"),
+            btn("►►| Skip", "yt:skip", style="success"),
+            btn("■ Stop", "yt:stop", style="danger"),
+        ])
+    else:
+        rows.append([
+            btn("►►| Skip", "yt:skip", style="primary"),
+            btn("■ Stop", "yt:stop", style="danger"),
+        ])
+    rows.append([btn("Queue", "yt:queue", style="primary"), btn("← Back", "nav:main", style="primary")])
+    return InlineKeyboardMarkup(rows)

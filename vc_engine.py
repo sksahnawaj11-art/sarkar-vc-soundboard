@@ -1044,6 +1044,80 @@ class VCEngine:
         self.loop_mode[aid] = nxt
         return nxt
 
+    def _make_media_stream(self, path: str, is_video: bool = False):
+        if not is_video:
+            return make_audio_stream(path)
+        kwargs = {}
+        if AudioQuality is not None:
+            kwargs["audio_parameters"] = AudioQuality.HIGH
+        try:
+            return MediaStream(path, **kwargs)
+        except TypeError:
+            return MediaStream(path)
+
+    async def play_yt_track(self, uid: int, track: dict, aid=None, chat_id=None):
+        s = await db.get_settings(uid)
+        if not aid:
+            pdoc = await db.get_default_player(uid)
+            if not pdoc:
+                return False, "Pehle Add Account mein VC Joiner Account add karo."
+            aid = pdoc["_id"]
+        if aid not in self.calls or self.acc_owner.get(aid) != int(uid):
+            return False, "VC Joiner Account offline hai."
+        if not chat_id:
+            chat_id = self.current_chat.get(aid) or s.get("active_group")
+        if not chat_id:
+            cid, _ = await self.find_user_vc(uid, force_dialogs=True)
+            chat_id = cid
+        if not chat_id:
+            return False, "Koi active VC nahi mili. Pehle VC join karke Follow Me dabao."
+
+        ok_chat, chat_err = await self._ensure_joined_chat(uid, self.clients[aid], chat_id)
+        if not ok_chat:
+            return False, chat_err
+        ok_ff, ff_err = _ffmpeg_ok_or_error()
+        if not ok_ff:
+            return False, ff_err
+
+        mtype = "video" if track.get("mode") == "video" else "audio"
+        from youtube import download_shruti_media
+        path, err = await download_shruti_media(track.get("vid") or track.get("url") or "", media_type=mtype)
+        if not path:
+            return False, f"YT download error: {err}"
+
+        dur = await asyncio.to_thread(_probe_duration_sync, path)
+        call = self.calls[aid]
+        already_in = bool(self.in_vc.get(aid) and self.current_chat.get(aid) == chat_id)
+        methods = ["play", "change_stream"] if already_in else ["play", "join_group_call"]
+        stream = self._make_media_stream(path, is_video=(mtype == "video"))
+        self.ignore_end_until[aid] = time.monotonic() + 2.0
+        try:
+            await _safe_call(call, methods, chat_id, stream)
+        except Exception as e:
+            self.ignore_end_until[aid] = 0.0
+            traceback.print_exc()
+            return False, f"YT Play error: {_short_tb(e)}"
+
+        self.playing[aid] = True
+        self.is_paused[aid] = False
+        self.stopped[aid] = False
+        self.current_chat[aid] = chat_id
+        self.in_vc[aid] = True
+        self.is_muted[aid] = False
+        self.current_vid[aid] = f"yt:{mtype}:{track.get('vid')}"
+        self.current_vdoc[aid] = None
+        self.duration[aid] = dur
+        self.base_offset[aid] = 0.0
+        self.paused_pos[aid] = 0.0
+        self.started_at[aid] = time.monotonic()
+        self._cleanup_seek_file(aid)
+        try:
+            await _safe_call(call, ["unmute", "unmute_stream"], chat_id)
+        except Exception:
+            pass
+        await db.update_settings(uid, active_group=chat_id)
+        return True, f"Playing ({mtype}): {track.get('title')}"
+
     async def stop_audio(self, uid: int, aid: str):
         if aid not in self.calls or self.acc_owner.get(aid) != int(uid):
             return False, "VC Joiner Account online nahi hai."

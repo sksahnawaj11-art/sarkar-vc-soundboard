@@ -74,11 +74,33 @@ async def _refresh_live_once(uid: int):
     info = LIVE_MSG.get(uid)
     if not info:
         return False
-    vdoc = await db.get_voice(uid, info["vid"])
-    if not vdoc:
-        _stop_live(uid)
-        return False
-    text, mk, snap = await _build_player_view(uid, vdoc)
+    if str(info["vid"]).startswith("yt:"):
+        track = yt_mgr.get_current(uid)
+        pdoc = await db.get_default_player(uid)
+        aid = pdoc["_id"] if pdoc else None
+        running = bool(aid and engine.playing.get(aid) and str(engine.current_vid.get(aid, "")).startswith("yt:"))
+        if not track or not running:
+            if track and not running:
+                nxt = yt_mgr.pop_next(uid)
+                if nxt and aid:
+                    ok, _ = await engine.play_yt_track(uid, nxt, aid=aid)
+                    if ok:
+                        info["vid"] = f"yt:{nxt.get('mode','audio')}:{nxt['vid']}"
+                        track = nxt
+                        running = True
+        if not track or not running:
+            _stop_live(uid)
+            return False
+        text, mk = await _build_yt_view(uid, track, status_txt="Paused" if (aid and engine.is_paused.get(aid)) else "Running")
+        pos = engine.get_position(aid) if aid else 0.0
+        dur = float(engine.duration.get(aid) or 0.0) if aid else 0.0
+        snap = {"pos": pos, "dur": dur, "loop": False, "playing": running, "paused": bool(aid and engine.is_paused.get(aid))}
+    else:
+        vdoc = await db.get_voice(uid, info["vid"])
+        if not vdoc:
+            _stop_live(uid)
+            return False
+        text, mk, snap = await _build_player_view(uid, vdoc)
     sig = (text, int(snap["pos"]), int(snap["dur"]), snap["loop"])
     if info.get("sig") == sig:
         return bool(snap["playing"] and not snap["paused"])
@@ -125,6 +147,48 @@ async def _show_player(cb, uid: int, vdoc, status_override: str = None, keep_liv
     else:
         _stop_live(uid)
 
+
+
+async def _build_yt_view(uid: int, track: dict, status_txt: str = None):
+    pdoc = await db.get_default_player(uid)
+    aid = pdoc["_id"] if pdoc else None
+    running = bool(aid and engine.playing.get(aid) and str(engine.current_vid.get(aid, "")).startswith("yt:"))
+    paused = bool(aid and engine.is_paused.get(aid))
+    pos = engine.get_position(aid) if (aid and running) else 0.0
+    dur = float(engine.duration.get(aid) or 0.0) if (aid and running) else 0.0
+    mode = "Video" if (track and track.get("mode") == "video") else "Audio"
+    if not track:
+        return "**YT Play**\nGaane ka naam ya link bhejo (`/play` ya `/vplay`).", kb.yt_kb(False)
+    st = status_txt or ("Paused" if paused else ("Running" if running else "Queued"))
+    txt = (
+        f"**YT {mode} — {track['title']}**\n"
+        f"Status: `{st}` | Duration: `{track.get('duration', '--:--')}`\n"
+        f"Queue left: `{len(yt_mgr.get_queue(uid))}`"
+    )
+    return txt, kb.yt_kb(running=running, paused=paused, pos=pos, dur=dur)
+
+
+async def _start_yt_track(msg_or_cb, uid: int, query: str, mode: str = "audio", edit_msg=None):
+    wait = edit_msg or await msg_or_cb.reply_text(f"Searching ({mode}): **{query}**...")
+    track = await search_yt(query)
+    if not track:
+        await wait.edit_text("Gaana nahi mila.", reply_markup=kb.yt_kb(False))
+        return
+    track["mode"] = mode
+    first, qpos = yt_mgr.enqueue(uid, track)
+    if not first:
+        txt, mk = await _build_yt_view(uid, track, status_txt=f"Queued #{qpos}")
+        await wait.edit_text(txt, reply_markup=mk)
+        return
+    await wait.edit_text(f"Downloading & starting ({mode}): **{track['title']}**...")
+    ok, m = await engine.play_yt_track(uid, track)
+    if not ok:
+        yt_mgr.clear(uid)
+        await wait.edit_text(f"**{track['title']}**\nError: {m}", reply_markup=kb.yt_kb(False))
+        return
+    txt, mk = await _build_yt_view(uid, track, status_txt="Running")
+    await wait.edit_text(txt, reply_markup=mk)
+    _start_live(uid, wait.chat.id, wait.id, f"yt:{mode}:{track['vid']}")
 
 async def _status_text(uid: int):
     s = await db.get_settings(uid)
@@ -199,6 +263,37 @@ async def cmd_start(_, msg):
     s = await db.get_settings(uid)
     await msg.reply_text(await _status_text(uid), reply_markup=kb.main_kb(s, is_owner=(uid == int(OWNER_ID))))
 
+
+
+@bot.on_message(ALLOWED_DM & filters.command(["play", "vplay"]))
+async def cmd_yt_play(_, msg):
+    uid = msg.from_user.id
+    mode = "video" if (msg.command and msg.command[0].lower() == "vplay") else "audio"
+    parts = (msg.text or "").split(None, 1)
+    if len(parts) < 2 or not parts[1].strip():
+        await msg.reply_text(f"Usage: `/{mode} <gaana naam ya link>`")
+        return
+    await _start_yt_track(msg, uid, parts[1].strip(), mode=mode)
+
+
+@bot.on_message(ALLOWED_DM & filters.command(["skip", "next"]))
+async def cmd_yt_skip(_, msg):
+    uid = msg.from_user.id
+    pdoc = await db.get_default_player(uid)
+    if not pdoc:
+        await msg.reply_text("Pehle Add Account mein VC Joiner Account add karo.")
+        return
+    nxt = yt_mgr.pop_next(uid)
+    if not nxt:
+        await engine.stop_audio(uid, pdoc["_id"])
+        _stop_live(uid)
+        await msg.reply_text("Queue khali — stopped.")
+        return
+    ok, m = await engine.play_yt_track(uid, nxt, aid=pdoc["_id"])
+    txt, mk = await _build_yt_view(uid, nxt, status_txt="Running" if ok else m)
+    sent = await msg.reply_text(txt, reply_markup=mk)
+    if ok:
+        _start_live(uid, sent.chat.id, sent.id, f"yt:{nxt.get('mode','audio')}:{nxt['vid']}")
 
 @bot.on_message(ALLOWED_DM & filters.command("cancel"))
 async def cmd_cancel(_, msg):
