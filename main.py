@@ -545,11 +545,7 @@ async def _render_main(cb, uid: int):
     fn = cb.from_user.first_name or "User"
     cap = await _welcome_caption(uid, fn)
     w_img = await _make_welcome_thumb(uid, fn)
-    try:
-        await cb.message.delete()
-    except Exception:
-        pass
-    await _send_card(cb.message.chat.id, cap, kb.main_kb(s, is_owner=(uid == int(OWNER_ID))), photo_path=w_img)
+    await _edit_card_cb(cb, cap, kb.main_kb(s, is_owner=(uid == int(OWNER_ID))), photo_path=w_img, replace_photo=True)
 
 
 async def _render_voices(cb, uid: int):
@@ -558,7 +554,7 @@ async def _render_voices(cb, uid: int):
     voices = await db.list_voices(uid)
     mode = "ᴅᴇʟᴇᴛᴇ ᴍᴏᴅᴇ ᴏɴ — ᴊɪꜱ ᴄʟɪᴘ ᴘᴀʀ ᴛᴀᴘ ᴋᴀʀᴏɢᴇ ᴅᴇʟᴇᴛᴇ ʜᴏ ᴊᴀʏᴇɢɪ." if u["del_mode"] else "ᴄʟɪᴘ ᴘᴀʀ ᴛᴀᴘ ᴋᴀʀᴏ — ᴘʟᴀʏᴇʀ ᴄᴀʀᴅ ᴋʜᴜʟᴇɢᴀ."
     txt = f"▶ <b>ᴘʟᴀʏ ᴠᴏɪᴄᴇ</b> (<code>{len(voices)}</code> saved)\n<blockquote>{mode}</blockquote>"
-    await _edit_card_cb(cb, txt, kb.voices_kb(voices, u["page"], 12, u["del_mode"]))
+    await _edit_card_cb(cb, txt, kb.voices_kb(voices, u["page"], 10, u["del_mode"]))
 
 
 async def _render_add_account(cb):
@@ -1251,8 +1247,6 @@ async def on_text(_, msg):
     st = STATE.get(uid)
     text = (msg.text or "").strip()
     if not text:
-        return
-    if await _handle_reply_btn(msg, uid, is_owner, text):
         return
 
     if not st:

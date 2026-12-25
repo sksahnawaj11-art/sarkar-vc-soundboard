@@ -1,5 +1,5 @@
 import inspect
-from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton
+from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 try:
     from pyrogram.enums import ButtonStyle as _BTN_STYLE
@@ -8,26 +8,50 @@ except Exception:
 
 _BTN_PARAMS = set(inspect.signature(InlineKeyboardButton.__init__).parameters.keys())
 
+# Apne custom emoji IDs yahan paste karo (blank "" rehne par normal text/emoji dikhega)
+BTN_EMOJI = {
+    "play_voice": "",
+    "add_voice": "",
+    "follow": "",
+    "stop": "",
+    "auto_follow": "",
+    "leave": "",
+    "add_acc": "",
+    "my_acc": "",
+    "add_group": "",
+    "log_ch": "",
+    "admins": "",
+    "replay": "",
+    "pause": "",
+    "play": "",
+    "skip": "",
+    "loop": "",
+    "autoplay": "",
+}
 
-_RKM_PARAMS = set(inspect.signature(ReplyKeyboardMarkup.__init__).parameters.keys())
-MENU_COLORS = False
 
-
-def btn(text, data=None, url=None, style=None, keep_style=False):
+def btn(text, data=None, url=None, style=None, emoji_key=None):
     kw = {}
     if data is not None:
         kw["callback_data"] = data
     if url is not None:
         kw["url"] = url
-    use_style = style if (keep_style or MENU_COLORS) else None
-    if use_style and "style" in _BTN_PARAMS:
-        mapped = getattr(_BTN_STYLE, use_style.upper(), None) if _BTN_STYLE is not None else None
-        kw["style"] = mapped if mapped is not None else use_style
+    if style and "style" in _BTN_PARAMS:
+        mapped = getattr(_BTN_STYLE, style.upper(), None) if _BTN_STYLE is not None else None
+        kw["style"] = mapped if mapped is not None else style
+    eid = BTN_EMOJI.get(emoji_key, "") if emoji_key else ""
+    if eid and "icon_custom_emoji_id" in _BTN_PARAMS:
+        kw["icon_custom_emoji_id"] = str(eid)
     try:
         return InlineKeyboardButton(text, **kw)
     except TypeError:
-        kw.pop("style", None)
-        return InlineKeyboardButton(text, **kw)
+        kw.pop("icon_custom_emoji_id", None)
+        try:
+            return InlineKeyboardButton(text, **kw)
+        except TypeError:
+            kw.pop("style", None)
+            return InlineKeyboardButton(text, **kw)
+
 
 def fmt_time(sec):
     s = max(0, int(sec or 0))
@@ -52,24 +76,36 @@ def make_progress_bar(pos, dur, width=9):
 def main_kb(settings, is_owner=False):
     af = settings.get("auto_follow", True)
     rows = [
-        [KeyboardButton("▶ Voices"), KeyboardButton("＋ Add Voice"), KeyboardButton("◎ Follow")],
-        [KeyboardButton("■ Stop"), KeyboardButton(f"⇄ Auto: {'ON' if af else 'OFF'}"), KeyboardButton("✖ Leave VC")],
-        [KeyboardButton("＋ Account"), KeyboardButton("⚙ Accounts"), KeyboardButton("🔗 Group")],
+        [
+            btn("▶ ᴘʟᴀʏ ᴠᴏɪᴄᴇ", "nav:voices", style="success", emoji_key="play_voice"),
+            btn("＋ ᴀᴅᴅ ᴠᴏɪᴄᴇ", "nav:add_v", emoji_key="add_voice"),
+        ],
+        [
+            btn("◎ ꜰᴏʟʟᴏᴡ ᴍᴇ", "vc:follow", style="success", emoji_key="follow"),
+            btn("■ ꜱᴛᴏᴘ", "vc:stop", style="danger", emoji_key="stop"),
+        ],
+        [
+            btn(f"⇄ ᴀᴜᴛᴏ-ꜰᴏʟʟᴏᴡ: {'ᴏɴ' if af else 'ᴏꜰꜰ'}", "vc:auto", style="success" if af else None, emoji_key="auto_follow"),
+            btn("✖ ʟᴇᴀᴠᴇ ᴠᴄ", "vc:leave", emoji_key="leave"),
+        ],
+        [
+            btn("＋ ᴀᴅᴅ ᴀᴄᴄᴏᴜɴᴛ", "nav:add_acc", style="primary", emoji_key="add_acc"),
+            btn("⚙ ᴍʏ ᴀᴄᴄᴏᴜɴᴛꜱ", "nav:acc", emoji_key="my_acc"),
+        ],
+        [
+            btn("🔗 ᴀᴅᴅ ɢʀᴏᴜᴘ", "vc:add_g", emoji_key="add_group"),
+            btn("📁 ʟᴏɢ ᴄʜᴀɴɴᴇʟ", "set:log", style="primary", emoji_key="log_ch"),
+        ],
     ]
-    last = [KeyboardButton("📁 Log")]
     if is_owner:
-        last.append(KeyboardButton("👑 Admins"))
-    rows.append(last)
-    kw = {"resize_keyboard": True}
-    if "is_persistent" in _RKM_PARAMS:
-        kw["is_persistent"] = True
-    return ReplyKeyboardMarkup(rows, **kw)
+        rows.append([btn("👑 ᴀᴅᴍɪɴꜱ", "nav:admins", emoji_key="admins")])
+    return InlineKeyboardMarkup(rows)
+
 
 def quick_vc_kb():
     return InlineKeyboardMarkup([
-        [btn("▶ ᴘʟᴀʏ ᴠᴏɪᴄᴇ", "nav:voices", style="success"), btn("🎧 ʏᴛ ᴘʟᴀʏ", "nav:yt", style="primary")],
-        [btn("■ ꜱᴛᴏᴘ", "vc:stop", style="danger"), btn("✖ ʟᴇᴀᴠᴇ ᴠᴄ", "vc:leave", style="danger")],
-        [btn("⌂ ᴍᴇɴᴜ", "nav:main", style="primary")],
+        [btn("▶ ᴘʟᴀʏ ᴠᴏɪᴄᴇ", "nav:voices", style="success", emoji_key="play_voice"), btn("■ ꜱᴛᴏᴘ", "vc:stop", style="danger", emoji_key="stop")],
+        [btn("✖ ʟᴇᴀᴠᴇ ᴠᴄ", "vc:leave", emoji_key="leave"), btn("⌂ ᴍᴇɴᴜ", "nav:main", style="primary")],
     ])
 
 
@@ -80,19 +116,20 @@ def cancel_kb(back_data="nav:main"):
 def player_kb(vid, pos=0, dur=0, loop_on=False, autoplay_on=False):
     bar = make_progress_bar(pos, dur, width=9)
     return InlineKeyboardMarkup([
-        [btn(bar, f"p:bar:{vid}", style="danger", keep_style=True)],
+        [btn(bar, f"p:bar:{vid}", style="danger")],
         [
-            btn("⇄", f"p:replay:{vid}", style="success", keep_style=True),
-            btn("⏸", f"p:pause:{vid}"),
-            btn("▶", f"p:play:{vid}", style="primary", keep_style=True),
-            btn("⏭", f"p:skip:{vid}"),
+            btn("⇄", f"p:replay:{vid}", style="success", emoji_key="replay"),
+            btn("⏸", f"p:pause:{vid}", emoji_key="pause"),
+            btn("▶", f"p:play:{vid}", style="primary", emoji_key="play"),
+            btn("⏭", f"p:skip:{vid}", emoji_key="skip"),
         ],
         [
-            btn("⛔ ×", f"p:stop:{vid}"),
-            btn(f"↻ ({'On' if loop_on else 'Off'})", f"p:loop:{vid}", style="primary", keep_style=True),
-            btn(f"✨ AUTO ({'On' if autoplay_on else 'Off'})", f"p:autoplay:{vid}"),
+            btn("⛔ ×", f"p:stop:{vid}", emoji_key="stop"),
+            btn(f"↻ ({'On' if loop_on else 'Off'})", f"p:loop:{vid}", style="primary", emoji_key="loop"),
+            btn(f"✨ AUTO ({'On' if autoplay_on else 'Off'})", f"p:autoplay:{vid}", style="success" if autoplay_on else None, emoji_key="autoplay"),
         ],
     ])
+
 
 def voice_saved_kb(vid):
     return player_kb(vid, 0, 0, False, False)
@@ -102,31 +139,32 @@ def yt_kb(running=False, paused=False, pos=0, dur=0, loop_on=False, autoplay_on=
     if running:
         bar = make_progress_bar(pos, dur, width=9)
         return InlineKeyboardMarkup([
-            [btn(bar, "yt:bar", style="danger", keep_style=True)],
+            [btn(bar, "yt:bar", style="danger")],
             [
-                btn("⇄", "yt:replay", style="success", keep_style=True),
-                btn("⏸", "yt:pause"),
-                btn("▶", "yt:play", style="primary", keep_style=True),
-                btn("⏭", "yt:skip"),
+                btn("⇄", "yt:replay", style="success", emoji_key="replay"),
+                btn("⏸", "yt:pause", emoji_key="pause"),
+                btn("▶", "yt:play", style="primary", emoji_key="play"),
+                btn("⏭", "yt:skip", emoji_key="skip"),
             ],
             [
-                btn("⛔ ×", "yt:stop"),
-                btn(f"↻ ({'On' if loop_on else 'Off'})", "yt:loop", style="primary", keep_style=True),
-                btn(f"✨ AUTO ({'On' if autoplay_on else 'Off'})", "yt:autoplay"),
+                btn("⛔ ×", "yt:stop", emoji_key="stop"),
+                btn(f"↻ ({'On' if loop_on else 'Off'})", "yt:loop", style="primary", emoji_key="loop"),
+                btn(f"✨ AUTO ({'On' if autoplay_on else 'Off'})", "yt:autoplay", style="success" if autoplay_on else None, emoji_key="autoplay"),
             ],
         ])
     return InlineKeyboardMarkup([
         [
-            btn("⏭", "yt:skip"),
-            btn("⛔ ×", "yt:stop"),
-            btn(f"✨ AUTO ({'On' if autoplay_on else 'Off'})", "yt:autoplay"),
+            btn("⏭", "yt:skip", emoji_key="skip"),
+            btn("⛔ ×", "yt:stop", emoji_key="stop"),
+            btn(f"✨ AUTO ({'On' if autoplay_on else 'Off'})", "yt:autoplay", style="success" if autoplay_on else None, emoji_key="autoplay"),
         ],
     ])
+
 
 def yt_queue_kb(has_current=False, has_queue=False):
     rows = []
     if has_queue:
-        rows.append([btn("ᴄʟᴇᴀʀ ǫᴜᴇᴜᴇ", "yt:clear_q", style="danger"), btn("⏭ ꜱᴋɪᴘ", "yt:skip", style="success")])
+        rows.append([btn("ᴄʟᴇᴀʀ ǫᴜᴇᴜᴇ", "yt:clear_q", style="danger"), btn("⏭ ꜱᴋɪᴘ", "yt:skip", style="success", emoji_key="skip")])
     if has_current:
         rows.append([btn("← ᴘʟᴀʏᴇʀ", "yt:back_player", style="primary")])
     rows.append([btn("⌂ ᴍᴇɴᴜ", "nav:main", style="primary")])
@@ -143,10 +181,10 @@ def voices_kb(voices, page, per_page, delete_mode=False):
     buf = []
     for v in chunk:
         if delete_mode:
-            buf.append(btn(f"✕ {v['name'][:9]}", f"v:del:{v['_id']}", style="danger"))
+            buf.append(btn(f"✕ {v['name'][:14]}", f"v:del:{v['_id']}", style="danger"))
         else:
-            buf.append(btn(v["name"][:11], f"v:open:{v['_id']}", style="success"))
-        if len(buf) == 3:
+            buf.append(btn(v["name"][:16], f"v:open:{v['_id']}", style="success", emoji_key="play_voice"))
+        if len(buf) == 2:
             rows.append(buf)
             buf = []
     if buf:
@@ -160,27 +198,26 @@ def voices_kb(voices, page, per_page, delete_mode=False):
         ])
 
     del_lbl = "✓ ᴅᴏɴᴇ" if delete_mode else "🗑 ᴅᴇʟᴇᴛᴇ"
-    del_st = "success" if delete_mode else "danger"
-    rows.append([btn("■ ꜱᴛᴏᴘ", "vc:stop", style="danger"), btn(del_lbl, "v:delmode", style=del_st)])
-    rows.append([btn("＋ ᴀᴅᴅ ᴠᴏɪᴄᴇ", "nav:add_v", style="primary"), btn("⌂ ᴍᴇɴᴜ", "nav:main", style="primary")])
+    rows.append([btn("■ ꜱᴛᴏᴘ", "vc:stop", style="danger", emoji_key="stop"), btn(del_lbl, "v:delmode", style="success" if delete_mode else None)])
+    rows.append([btn("＋ ᴀᴅᴅ ᴠᴏɪᴄᴇ", "nav:add_v", style="primary", emoji_key="add_voice"), btn("⌂ ᴍᴇɴᴜ", "nav:main")])
     return InlineKeyboardMarkup(rows)
 
 
 def add_account_kb():
     return InlineKeyboardMarkup([
-        [btn("＋ ᴠᴄ ᴊᴏɪɴᴇʀ ᴀᴄᴄᴏᴜɴᴛ (ᴀʟᴛ)", "acc:add_pl", style="success")],
-        [btn("＋ ᴍᴇʀᴀ ᴍᴀɪɴ ᴀᴄᴄᴏᴜɴᴛ (ᴛʀᴀᴄᴋ)", "acc:add_tr", style="primary")],
-        [btn("⚙ ᴍʏ ᴀᴄᴄᴏᴜɴᴛꜱ", "nav:acc", style="primary"), btn("⌂ ᴍᴇɴᴜ", "nav:main", style="primary")],
+        [btn("＋ ᴠᴄ ᴊᴏɪɴᴇʀ ᴀᴄᴄᴏᴜɴᴛ (ᴀʟᴛ)", "acc:add_pl", style="success", emoji_key="add_acc")],
+        [btn("＋ ᴍᴇʀᴀ ᴍᴀɪɴ ᴀᴄᴄᴏᴜɴᴛ (ᴛʀᴀᴄᴋ)", "acc:add_tr", style="primary", emoji_key="add_acc")],
+        [btn("⚙ ᴍʏ ᴀᴄᴄᴏᴜɴᴛꜱ", "nav:acc", emoji_key="my_acc"), btn("⌂ ᴍᴇɴᴜ", "nav:main")],
     ])
 
 
 def accounts_kb(accounts):
-    rows = [[btn("＋ ᴀᴅᴅ ᴀᴄᴄᴏᴜɴᴛ", "nav:add_acc", style="success")]]
+    rows = [[btn("＋ ᴀᴅᴅ ᴀᴄᴄᴏᴜɴᴛ", "nav:add_acc", style="success", emoji_key="add_acc")]]
     buf = []
     for a in accounts:
         if a["role"] == "player":
             tag = "VC*" if a.get("is_default") else "VC"
-            st = "success" if a.get("is_default") else "primary"
+            st = "success" if a.get("is_default") else None
         else:
             tag = "Main"
             st = "primary"
@@ -190,7 +227,7 @@ def accounts_kb(accounts):
             buf = []
     if buf:
         rows.append(buf)
-    rows.append([btn("⌂ ᴍᴇɴᴜ", "nav:main", style="primary")])
+    rows.append([btn("⌂ ᴍᴇɴᴜ", "nav:main")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -201,13 +238,13 @@ def account_detail_kb(acc):
         rows.append([btn("★ ꜱᴇᴛ ᴅᴇꜰᴀᴜʟᴛ", f"acc:def:{aid}", style="primary"), btn("🗑 ᴅᴇʟᴇᴛᴇ", f"acc:del:{aid}", style="danger")])
     else:
         rows.append([btn("🗑 ᴅᴇʟᴇᴛᴇ", f"acc:del:{aid}", style="danger")])
-    rows.append([btn("← ʙᴀᴄᴋ", "nav:acc", style="primary")])
+    rows.append([btn("← ʙᴀᴄᴋ", "nav:acc")])
     return InlineKeyboardMarkup(rows)
 
 
 def account_del_confirm_kb(aid):
     return InlineKeyboardMarkup([
-        [btn("✓ ᴄᴏɴꜰɪʀᴍ ᴅᴇʟᴇᴛᴇ", f"acc:delc:{aid}", style="danger"), btn("✖ ᴄᴀɴᴄᴇʟ", f"acc:v:{aid}", style="primary")],
+        [btn("✓ ᴄᴏɴꜰɪʀᴍ ᴅᴇʟᴇᴛᴇ", f"acc:delc:{aid}", style="danger"), btn("✖ ᴄᴀɴᴄᴇʟ", f"acc:v:{aid}")],
     ])
 
 
@@ -216,5 +253,5 @@ def admins_kb(admins):
     for a in admins:
         nm = (a.get("name") or str(a["user_id"]))[:16]
         rows.append([btn(f"{nm} ({a['user_id']})", "noop"), btn("ʀᴇᴍᴏᴠᴇ", f"adm:del:{a['user_id']}", style="danger")])
-    rows.append([btn("⌂ ᴍᴇɴᴜ", "nav:main", style="primary")])
+    rows.append([btn("⌂ ᴍᴇɴᴜ", "nav:main")])
     return InlineKeyboardMarkup(rows)
