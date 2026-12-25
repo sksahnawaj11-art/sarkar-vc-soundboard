@@ -6,9 +6,11 @@ from config import API_ID, API_HASH, BOT_TOKEN, OWNER_ID, validate_config
 import database as db
 import keyboards as kb
 from vc_engine import VCEngine, ensure_silence_file
+from yt_helper import YTQueueManager, search_yt
 
 bot = Client("sarkar_vc_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, in_memory=True)
 engine = VCEngine()
+yt_mgr = YTQueueManager()
 
 STATE = {}
 UI = {}
@@ -156,65 +158,87 @@ async def _build_yt_view(uid: int, track: dict, status_txt: str = None):
     paused = bool(aid and engine.is_paused.get(aid))
     pos = engine.get_position(aid) if (aid and running) else 0.0
     dur = float(engine.duration.get(aid) or 0.0) if (aid and running) else 0.0
-    mode = "Video" if (track and track.get("mode") == "video") else "Audio"
+    mode_lbl = "ᴠɪᴅᴇᴏ" if (track and track.get("mode") == "video") else "ᴀᴜᴅɪᴏ"
     if not track:
-        return "**YT Play**\nGaane ka naam ya link bhejo (`/play` ya `/vplay`).", kb.yt_kb(False)
-    st = status_txt or ("Paused" if paused else ("Running" if running else "Queued"))
+        return "✦ **ʏᴛ ᴘʟᴀʏ**\nɢᴀᴀɴᴇ ᴋᴀ ɴᴀᴀᴍ ʏᴀ ʟɪɴᴋ ʙʜᴇᴊᴏ (`/play` ʏᴀ `/vplay`).", kb.yt_kb(False)
+    st = status_txt or ("ᴘᴀᴜꜱᴇᴅ" if paused else ("ʀᴜɴɴɪɴɢ" if running else "ǫᴜᴇᴜᴇᴅ"))
     txt = (
-        f"**YT {mode} — {track['title']}**\n"
-        f"Status: `{st}` | Duration: `{track.get('duration', '--:--')}`\n"
-        f"Queue left: `{len(yt_mgr.get_queue(uid))}`"
+        f"♪ **ɴᴏᴡ ᴘʟᴀʏɪɴɢ** (`{mode_lbl}`)\n\n"
+        f"**{track['title']}**\n"
+        f"▸ ꜱᴛᴀᴛᴜꜱ: `{st}`\n"
+        f"▸ ᴅᴜʀᴀᴛɪᴏɴ: `{track.get('duration', '--:--')}`\n"
+        f"▸ ǫᴜᴇᴜᴇ: `{len(yt_mgr.get_queue(uid))}`"
     )
     return txt, kb.yt_kb(running=running, paused=paused, pos=pos, dur=dur)
 
 
 async def _start_yt_track(msg_or_cb, uid: int, query: str, mode: str = "audio", edit_msg=None):
-    wait = edit_msg or await msg_or_cb.reply_text(f"Searching ({mode})... `1%`")
-    last_pct = 0
+    import inspect
+    mode_lbl = "ᴠɪᴅᴇᴏ" if mode == "video" else "ᴀᴜᴅɪᴏ"
+    wait = edit_msg or await msg_or_cb.reply_text(
+        f"✦ **ꜱᴇᴀʀᴄʜɪɴɢ {mode_lbl}...**\n`▱▱▱▱▱▱▱▱▱▱ 1%`"
+    )
+    last_pct = 1
     last_edit = 0.0
 
     def _bar(pct: int) -> str:
         p = max(0, min(100, int(pct)))
         filled = p // 10
-        return ("■" * filled) + ("□" * (10 - filled))
+        return ("▰" * filled) + ("▱" * (10 - filled))
 
     async def _prog(pct: int, label: str, title: str = ""):
         nonlocal last_pct, last_edit
         now = asyncio.get_running_loop().time()
-        if pct < 100 and pct == last_pct and (now - last_edit) < 1.2:
+        if pct < 100 and pct == last_pct:
+            return
+        if pct < 100 and (now - last_edit) < 1.2:
             return
         last_pct = pct
         last_edit = now
-        hdr = f"**{title}**\n" if title else ""
+        hdr = f"♪ **{title}**\n" if title else ""
         try:
-            await wait.edit_text(f"{hdr}{label}\n`[{_bar(pct)}] {pct}%`")
+            await wait.edit_text(f"{hdr}✦ **{label}**\n`{_bar(pct)} {pct}%`")
         except Exception:
             pass
 
-    track, s_err = await search_yt(query, on_progress=lambda p, l: _prog(p, l))
+    if "on_progress" in inspect.signature(search_yt).parameters:
+        track, s_err = await search_yt(query, on_progress=lambda p, l: _prog(p, l))
+    else:
+        await _prog(20, "ꜱᴇᴀʀᴄʜɪɴɢ ʏᴏᴜᴛᴜʙᴇ...")
+        res = await search_yt(query)
+        track, s_err = res if isinstance(res, tuple) else (res, "Not found")
+
     if not track:
-        await wait.edit_text(f"Gaana nahi mila: {s_err}", reply_markup=kb.yt_kb(False))
+        await wait.edit_text(f"✖ **ɢᴀᴀɴᴀ ɴᴀʜɪ ᴍɪʟᴀ**\n`{s_err}`", reply_markup=kb.yt_kb(False))
         return
     track["mode"] = mode
     first, qpos = yt_mgr.enqueue(uid, track)
     if not first:
-        txt, mk = await _build_yt_view(uid, track, status_txt=f"Queued #{qpos}")
+        txt, mk = await _build_yt_view(uid, track, status_txt=f"ǫᴜᴇᴜᴇᴅ #{qpos}")
         await wait.edit_text(txt, reply_markup=mk)
         return
 
-    await _prog(45, "Downloading audio...", track["title"])
-    ok, m = await engine.play_yt_track(
-        uid,
-        track,
-        on_progress=lambda p, l, _t=track["title"]: _prog(p, l, _t),
-    )
+    await _prog(45, "ᴅᴏᴡɴʟᴏᴀᴅɪɴɢ...", track["title"])
+    if "on_progress" in inspect.signature(engine.play_yt_track).parameters:
+        ok, m = await engine.play_yt_track(
+            uid,
+            track,
+            on_progress=lambda p, l, _t=track["title"]: _prog(p, l, _t),
+        )
+    else:
+        ok, m = await engine.play_yt_track(uid, track)
+
     if not ok:
         yt_mgr.clear(uid)
-        await wait.edit_text(f"**{track['title']}**\nError: {m}", reply_markup=kb.yt_kb(False))
+        await wait.edit_text(
+            f"♪ **{track['title']}**\n✖ **ᴇʀʀᴏʀ:** `{m}`",
+            reply_markup=kb.yt_kb(False),
+        )
         return
-    txt, mk = await _build_yt_view(uid, track, status_txt="Running (100%)")
+    txt, mk = await _build_yt_view(uid, track, status_txt="ʀᴜɴɴɪɴɢ")
     await wait.edit_text(txt, reply_markup=mk)
     _start_live(uid, wait.chat.id, wait.id, f"yt:{mode}:{track['vid']}")
+
 
 async def _status_text(uid: int):
     s = await db.get_settings(uid)
