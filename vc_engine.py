@@ -1055,7 +1055,7 @@ class VCEngine:
         except TypeError:
             return MediaStream(path)
 
-    async def play_yt_track(self, uid: int, track: dict, aid=None, chat_id=None):
+    async def play_yt_track(self, uid: int, track: dict, aid=None, chat_id=None, on_progress=None):
         s = await db.get_settings(uid)
         if not aid:
             pdoc = await db.get_default_player(uid)
@@ -1081,7 +1081,11 @@ class VCEngine:
 
         mtype = "video" if track.get("mode") == "video" else "audio"
         from youtube import download_shruti_media
-        path, err = await download_shruti_media(track.get("vid") or track.get("url") or "", media_type=mtype)
+        path, err = await download_shruti_media(
+            track.get("vid") or track.get("url") or "",
+            media_type=mtype,
+            on_progress=on_progress,
+        )
         if not path:
             return False, f"YT download error: {err}"
 
@@ -1116,8 +1120,9 @@ class VCEngine:
         except Exception:
             pass
         await db.update_settings(uid, active_group=chat_id)
+        if on_progress:
+            await on_progress(100, "Playing on VC")
         return True, f"Playing ({mtype}): {track.get('title')}"
-
     async def stop_audio(self, uid: int, aid: str):
         if aid not in self.calls or self.acc_owner.get(aid) != int(uid):
             return False, "VC Joiner Account online nahi hai."

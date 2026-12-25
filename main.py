@@ -169,10 +169,33 @@ async def _build_yt_view(uid: int, track: dict, status_txt: str = None):
 
 
 async def _start_yt_track(msg_or_cb, uid: int, query: str, mode: str = "audio", edit_msg=None):
-    wait = edit_msg or await msg_or_cb.reply_text(f"Searching ({mode}): **{query}**...")
-    track = await search_yt(query)
+    wait = edit_msg or await msg_or_cb.reply_text(f"Searching ({mode})... `1%`")
+    last_pct = 0
+    last_edit = 0.0
+
+    def _bar(pct: int) -> str:
+        p = max(0, min(100, int(pct)))
+        filled = p // 10
+        return ("■" * filled) + ("□" * (10 - filled))
+
+    async def _prog(pct: int, label: str, title: str = ""):
+        nonlocal last_pct, last_edit
+        now = asyncio.get_running_loop().time()
+        if pct < 100 and pct == last_pct and (now - last_edit) < 1.2:
+            return
+        last_pct = pct
+        last_edit = now
+        hdr = f"**{title}**
+" if title else ""
+        try:
+            await wait.edit_text(f"{hdr}{label}
+`[{_bar(pct)}] {pct}%`")
+        except Exception:
+            pass
+
+    track, s_err = await search_yt(query, on_progress=lambda p, l: _prog(p, l))
     if not track:
-        await wait.edit_text("Gaana nahi mila.", reply_markup=kb.yt_kb(False))
+        await wait.edit_text(f"Gaana nahi mila: {s_err}", reply_markup=kb.yt_kb(False))
         return
     track["mode"] = mode
     first, qpos = yt_mgr.enqueue(uid, track)
@@ -180,16 +203,21 @@ async def _start_yt_track(msg_or_cb, uid: int, query: str, mode: str = "audio", 
         txt, mk = await _build_yt_view(uid, track, status_txt=f"Queued #{qpos}")
         await wait.edit_text(txt, reply_markup=mk)
         return
-    await wait.edit_text(f"Downloading & starting ({mode}): **{track['title']}**...")
-    ok, m = await engine.play_yt_track(uid, track)
+
+    await _prog(45, "Downloading audio...", track["title"])
+    ok, m = await engine.play_yt_track(
+        uid,
+        track,
+        on_progress=lambda p, l, _t=track["title"]: _prog(p, l, _t),
+    )
     if not ok:
         yt_mgr.clear(uid)
-        await wait.edit_text(f"**{track['title']}**\nError: {m}", reply_markup=kb.yt_kb(False))
+        await wait.edit_text(f"**{track['title']}**
+Error: {m}", reply_markup=kb.yt_kb(False))
         return
-    txt, mk = await _build_yt_view(uid, track, status_txt="Running")
+    txt, mk = await _build_yt_view(uid, track, status_txt="Running (100%)")
     await wait.edit_text(txt, reply_markup=mk)
     _start_live(uid, wait.chat.id, wait.id, f"yt:{mode}:{track['vid']}")
-
 async def _status_text(uid: int):
     s = await db.get_settings(uid)
     pdoc = await db.get_default_player(uid)
