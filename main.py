@@ -158,7 +158,7 @@ async def _welcome_caption(uid: int, first_name: str = ""):
     if s.get("active_group"):
         g = await db.get_group(uid, s["active_group"])
         g_name = g["title"] if g else str(s["active_group"])
-    log_lbl = await db.get_log_channel_label(uid)
+    log_lbl = str(await db.get_log_channel_label(uid)).replace("`", "").strip()
     nm = _esc(first_name or await _get_user_name(uid, "User"))
     return (
         f"🎧 <b>ᴡᴇʟᴄᴏᴍᴇ ᴛᴏ ꜱᴀʀᴋᴀʀ ᴍᴜꜱɪᴄ</b>\n\n"

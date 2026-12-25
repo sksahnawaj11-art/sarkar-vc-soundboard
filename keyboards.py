@@ -47,10 +47,8 @@ def make_progress_bar(pos, dur, width=9):
 
 def main_kb(settings, is_owner=False):
     af = settings.get("auto_follow", True)
-    ap = settings.get("autoplay", False)
     rows = [
         [btn("▶ ᴘʟᴀʏ ᴠᴏɪᴄᴇ", "nav:voices", style="success"), btn("＋ ᴀᴅᴅ ᴠᴏɪᴄᴇ", "nav:add_v", style="primary")],
-        [btn("🎧 ʏᴛ ᴘʟᴀʏ", "nav:yt", style="success"), btn(f"✨ ᴀᴜᴛᴏᴘʟᴀʏ: {'ᴏɴ' if ap else 'ᴏꜰꜰ'}", "set:autoplay", style="success" if ap else "danger")],
         [btn("◎ ꜰᴏʟʟᴏᴡ ᴍᴇ", "vc:follow", style="success"), btn("■ ꜱᴛᴏᴘ", "vc:stop", style="danger")],
         [btn(f"⇄ ᴀᴜᴛᴏ-ꜰᴏʟʟᴏᴡ: {'ᴏɴ' if af else 'ᴏꜰꜰ'}", "vc:auto", style="success" if af else "danger"), btn("✖ ʟᴇᴀᴠᴇ ᴠᴄ", "vc:leave", style="danger")],
         [btn("＋ ᴀᴅᴅ ᴀᴄᴄᴏᴜɴᴛ", "nav:add_acc", style="success"), btn("⚙ ᴍʏ ᴀᴄᴄᴏᴜɴᴛꜱ", "nav:acc", style="primary")],
@@ -59,7 +57,6 @@ def main_kb(settings, is_owner=False):
     if is_owner:
         rows.append([btn("👑 ᴀᴅᴍɪɴꜱ", "nav:admins", style="primary")])
     return InlineKeyboardMarkup(rows)
-
 
 def quick_vc_kb():
     return InlineKeyboardMarkup([
@@ -79,54 +76,45 @@ def player_kb(vid, pos=0, dur=0, loop_on=False, autoplay_on=False):
         [btn(bar, f"p:bar:{vid}", style="danger")],
         [
             btn("⇄", f"p:replay:{vid}", style="success"),
-            btn("⏸", f"p:pause:{vid}", style="danger"),
+            btn("⏸", f"p:pause:{vid}"),
             btn("▶", f"p:play:{vid}", style="primary"),
-            btn("⏭", f"p:skip:{vid}", style="primary"),
+            btn("⏭", f"p:skip:{vid}"),
         ],
         [
             btn("✕", f"p:stop:{vid}", style="danger"),
             btn(f"↻ ({'On' if loop_on else 'Off'})", f"p:loop:{vid}", style="primary"),
             btn(f"✨ AUTOPLAY ({'On' if autoplay_on else 'Off'})", f"p:autoplay:{vid}", style="success" if autoplay_on else "danger"),
         ],
-        [btn("← ᴠᴏɪᴄᴇꜱ", "nav:voices", style="primary"), btn("⌂ ᴍᴇɴᴜ", "nav:main", style="primary")],
     ])
-
 
 def voice_saved_kb(vid):
     return player_kb(vid, 0, 0, False, False)
 
 
 def yt_kb(running=False, paused=False, pos=0, dur=0, loop_on=False, autoplay_on=False, yt_url="", has_queue=False):
-    rows = []
     if running:
         bar = make_progress_bar(pos, dur, width=9)
-        rows.append([btn(bar, "yt:bar", style="danger")])
-        rows.append([
-            btn("⇄", "yt:replay", style="success"),
-            btn("⏸", "yt:pause", style="danger"),
-            btn("▶", "yt:play", style="primary"),
+        return InlineKeyboardMarkup([
+            [btn(bar, "yt:bar", style="danger")],
+            [
+                btn("⇄", "yt:replay", style="success"),
+                btn("⏸", "yt:pause"),
+                btn("▶", "yt:play", style="primary"),
+                btn("⏭", "yt:skip"),
+            ],
+            [
+                btn("✕", "yt:stop", style="danger"),
+                btn(f"↻ ({'On' if loop_on else 'Off'})", "yt:loop", style="primary"),
+                btn(f"✨ AUTOPLAY ({'On' if autoplay_on else 'Off'})", "yt:autoplay", style="success" if autoplay_on else "danger"),
+            ],
+        ])
+    return InlineKeyboardMarkup([
+        [
             btn("⏭", "yt:skip", style="primary"),
-        ])
-        rows.append([
             btn("✕", "yt:stop", style="danger"),
-            btn(f"↻ ({'On' if loop_on else 'Off'})", "yt:loop", style="primary"),
             btn(f"✨ AUTOPLAY ({'On' if autoplay_on else 'Off'})", "yt:autoplay", style="success" if autoplay_on else "danger"),
-        ])
-        rows.append([btn("« -20s", "yt:seek:-20", style="primary"), btn("+20s »", "yt:seek:20", style="success")])
-    else:
-        rows.append([
-            btn("⏭ ꜱᴋɪᴘ", "yt:skip", style="primary"),
-            btn("✕ ꜱᴛᴏᴘ", "yt:stop", style="danger"),
-            btn(f"✨ AUTOPLAY ({'On' if autoplay_on else 'Off'})", "yt:autoplay", style="success" if autoplay_on else "danger"),
-        ])
-
-    bottom = [btn("ǫᴜᴇᴜᴇ", "yt:queue", style="primary")]
-    if yt_url:
-        bottom.append(btn("▶ ʏᴏᴜᴛᴜʙᴇ", url=yt_url, style="danger"))
-    bottom.append(btn("⌂ ᴍᴇɴᴜ", "nav:main", style="primary"))
-    rows.append(bottom)
-    return InlineKeyboardMarkup(rows)
-
+        ],
+    ])
 
 def yt_queue_kb(has_current=False, has_queue=False):
     rows = []

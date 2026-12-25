@@ -41,6 +41,17 @@ def _text_w(draw, text: str, font) -> int:
             return len(text) * 10
 
 
+def _safe_pil_text(text: str, fallback: str = "Sarkar") -> str:
+    t = str(text or "")
+    for a, b in (("–", "-"), ("—", "-"), ("’", "'"), ("‘", "'"), ("“", '"'), ("”", '"'), ("•", "-")):
+        t = t.replace(a, b)
+    cleaned = "".join(ch if 32 <= ord(ch) <= 126 else " " for ch in t)
+    cleaned = " ".join(cleaned.split()).strip()
+    if sum(ch.isalnum() for ch in cleaned) < 2:
+        return fallback
+    return cleaned
+
+
 def _fit_text(draw, text: str, font, max_w: int) -> str:
     t = (text or "").strip()
     if not t:
@@ -186,7 +197,7 @@ def render_player_card(
         f_lbl = _load_font(18, True)
         d.rounded_rectangle([295, 405, 425, 434], radius=12, fill=(238, 176, 62, 235))
         d.text((314, 410), "NOW PLAY", font=f_lbl, fill=(18, 14, 10, 255))
-        req_lbl = _fit_text(d, (by_name or "USER").upper()[:12], f_lbl, 160)
+        req_lbl = _fit_text(d, _safe_pil_text(by_name, "USER").upper()[:12], f_lbl, 160)
         rw = _text_w(d, req_lbl, f_lbl)
         d.rounded_rectangle([920 - rw // 2 - 18, 405, 920 + rw // 2 + 18, 434], radius=12, fill=(238, 176, 62, 235))
         d.text((920 - rw // 2, 410), req_lbl, font=f_lbl, fill=(18, 14, 10, 255))
@@ -201,7 +212,7 @@ def render_player_card(
         f_title = _load_font(34, True)
         f_sub = _load_font(22, False)
         f_time = _load_font(19, True)
-        d.text((130, 494), _fit_text(d, title or "Sarkar Music", f_title, 720), font=f_title, fill=(255, 252, 244, 255))
+        d.text((130, 494), _fit_text(d, _safe_pil_text(title, "Sarkar Music"), f_title, 720), font=f_title, fill=(255, 252, 244, 255))
         d.text((130, 540), _fit_text(d, subtitle or "Sarkar Music & Soundboard", f_sub, 680), font=f_sub, fill=(238, 182, 76, 255))
 
         # Golden waveform equalizer bars on right
@@ -266,7 +277,7 @@ def render_welcome_card(out_path: str, user_name: str, user_img_path: str = ""):
         w1 = _text_w(d, t1, f_big)
         d.text((640 - w1 // 2, 430), t1, font=f_big, fill=(248, 200, 96, 255))
 
-        t2 = _fit_text(d, f"Welcome, {user_name or 'Owner'}", f_sub, 920)
+        t2 = _fit_text(d, f"Welcome, {_safe_pil_text(user_name, 'Sarkar')}", f_sub, 920)
         w2 = _text_w(d, t2, f_sub)
         d.text((640 - w2 // 2, 505), t2, font=f_sub, fill=(255, 250, 240, 255))
 
