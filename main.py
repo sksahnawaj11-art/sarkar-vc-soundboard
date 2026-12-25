@@ -545,7 +545,11 @@ async def _render_main(cb, uid: int):
     fn = cb.from_user.first_name or "User"
     cap = await _welcome_caption(uid, fn)
     w_img = await _make_welcome_thumb(uid, fn)
-    await _edit_card_cb(cb, cap, kb.main_kb(s, is_owner=(uid == int(OWNER_ID))), photo_path=w_img, replace_photo=True)
+    try:
+        await cb.message.delete()
+    except Exception:
+        pass
+    await _send_card(cb.message.chat.id, cap, kb.main_kb(s, is_owner=(uid == int(OWNER_ID))), photo_path=w_img)
 
 
 async def _render_voices(cb, uid: int):
@@ -554,7 +558,7 @@ async def _render_voices(cb, uid: int):
     voices = await db.list_voices(uid)
     mode = "ᴅᴇʟᴇᴛᴇ ᴍᴏᴅᴇ ᴏɴ — ᴊɪꜱ ᴄʟɪᴘ ᴘᴀʀ ᴛᴀᴘ ᴋᴀʀᴏɢᴇ ᴅᴇʟᴇᴛᴇ ʜᴏ ᴊᴀʏᴇɢɪ." if u["del_mode"] else "ᴄʟɪᴘ ᴘᴀʀ ᴛᴀᴘ ᴋᴀʀᴏ — ᴘʟᴀʏᴇʀ ᴄᴀʀᴅ ᴋʜᴜʟᴇɢᴀ."
     txt = f"▶ <b>ᴘʟᴀʏ ᴠᴏɪᴄᴇ</b> (<code>{len(voices)}</code> saved)\n<blockquote>{mode}</blockquote>"
-    await _edit_card_cb(cb, txt, kb.voices_kb(voices, u["page"], 10, u["del_mode"]))
+    await _edit_card_cb(cb, txt, kb.voices_kb(voices, u["page"], 12, u["del_mode"]))
 
 
 async def _render_add_account(cb):
@@ -1161,6 +1165,85 @@ async def on_media(_, msg):
     await msg.reply_text("<blockquote>Audio mil gayi! Ab iska <b>naam</b> likhkar bhejo:</blockquote>", reply_markup=kb.cancel_kb("nav:voices"), parse_mode=ParseMode.HTML)
 
 
+async def _handle_reply_btn(msg, uid: int, is_owner: bool, text: str) -> bool:
+    low = text.strip().lower()
+    chat_id = msg.chat.id
+    if low == "▶ voices":
+        await _safe_del(msg)
+        STATE.pop(uid, None)
+        _stop_live(uid)
+        u = _ui(uid)
+        u["del_mode"] = False
+        voices = await db.list_voices(uid)
+        txt = f"▶ <b>ᴘʟᴀʏ ᴠᴏɪᴄᴇ</b> (<code>{len(voices)}</code> saved)\n<blockquote>ᴄʟɪᴘ ᴘᴀʀ ᴛᴀᴘ ᴋᴀʀᴏ — ᴘʟᴀʏᴇʀ ᴄᴀʀᴅ ᴋʜᴜʟᴇɢᴀ.</blockquote>"
+        await bot.send_message(chat_id, txt, reply_markup=kb.voices_kb(voices, u["page"], 12, False), parse_mode=ParseMode.HTML)
+        return True
+    if low == "＋ add voice":
+        await _safe_del(msg)
+        _stop_live(uid)
+        if not await db.get_storage_log_channel(uid):
+            await bot.send_message(chat_id, "Pehle Log Channel set karo.")
+            return True
+        STATE[uid] = {"step": "add_voice_file"}
+        await bot.send_message(chat_id, "<blockquote>Koi bhi voice, comedy clip ya music file bhejo.</blockquote>", reply_markup=kb.cancel_kb("nav:voices"), parse_mode=ParseMode.HTML)
+        return True
+    if low == "◎ follow":
+        STATE.pop(uid, None)
+        await cmd_follow(None, msg)
+        return True
+    if low == "■ stop":
+        STATE.pop(uid, None)
+        await cmd_stop(None, msg)
+        return True
+    if low.startswith("⇄ auto"):
+        await _safe_del(msg)
+        STATE.pop(uid, None)
+        s = await db.get_settings(uid)
+        nxt = not s.get("auto_follow", True)
+        await db.update_settings(uid, auto_follow=nxt)
+        s["auto_follow"] = nxt
+        await bot.send_message(chat_id, f"<blockquote>⇄ <b>Auto-Follow:</b> <code>{'ON' if nxt else 'OFF'}</code></blockquote>", reply_markup=kb.main_kb(s, is_owner=is_owner), parse_mode=ParseMode.HTML)
+        return True
+    if low == "✖ leave vc":
+        STATE.pop(uid, None)
+        await cmd_leave(None, msg)
+        return True
+    if low == "＋ account":
+        await _safe_del(msg)
+        _stop_live(uid)
+        STATE.pop(uid, None)
+        txt = "＋ <b>ᴀᴄᴄᴏᴜɴᴛ ᴀᴅᴅ ᴋᴀʀᴏ</b>\n<blockquote>• <b>VC Joiner (Alt):</b> Silently VC join karke audio bajayega.\n• <b>Main Tracker:</b> Aapka main account track karega.</blockquote>"
+        await bot.send_message(chat_id, txt, reply_markup=kb.add_account_kb(), parse_mode=ParseMode.HTML)
+        return True
+    if low == "⚙ accounts":
+        await _safe_del(msg)
+        _stop_live(uid)
+        STATE.pop(uid, None)
+        accs = await db.list_accounts(uid)
+        await bot.send_message(chat_id, f"⚙ <b>ᴍʏ ᴀᴄᴄᴏᴜɴᴛꜱ</b> (<code>{len(accs)}</code>)\n<blockquote><code>[VC*]</code> = Active Joiner | <code>[Main]</code> = Tracker</blockquote>", reply_markup=kb.accounts_kb(accs), parse_mode=ParseMode.HTML)
+        return True
+    if low == "🔗 group":
+        await _safe_del(msg)
+        _stop_live(uid)
+        STATE[uid] = {"step": "add_group"}
+        await bot.send_message(chat_id, "<blockquote>Group ka <code>@username</code>, <code>t.me/...</code> link, ya <code>-100...</code> chat ID bhejo.</blockquote>", reply_markup=kb.cancel_kb("nav:main"), parse_mode=ParseMode.HTML)
+        return True
+    if low == "📁 log":
+        await _safe_del(msg)
+        _stop_live(uid)
+        STATE[uid] = {"step": "set_log_ch"}
+        await bot.send_message(chat_id, "<blockquote>Private Log Channel ID (<code>-100...</code>) bhejo ya wahan se message forward karo.</blockquote>", reply_markup=kb.cancel_kb("nav:main"), parse_mode=ParseMode.HTML)
+        return True
+    if low == "👑 admins" and is_owner:
+        await _safe_del(msg)
+        _stop_live(uid)
+        STATE.pop(uid, None)
+        admins = await db.list_admins()
+        await bot.send_message(chat_id, f"👑 <b>ᴀᴅᴍɪɴꜱ</b> (<code>{len(admins)}</code>)", reply_markup=kb.admins_kb(admins), parse_mode=ParseMode.HTML)
+        return True
+    return False
+
+
 @bot.on_message(ALLOWED_DM & ~filters.command(CMD_LIST))
 async def on_text(_, msg):
     uid = msg.from_user.id
@@ -1168,6 +1251,8 @@ async def on_text(_, msg):
     st = STATE.get(uid)
     text = (msg.text or "").strip()
     if not text:
+        return
+    if await _handle_reply_btn(msg, uid, is_owner, text):
         return
 
     if not st:
@@ -1271,7 +1356,11 @@ async def on_text(_, msg):
             await engine.start_account(acc)
             STATE.pop(uid, None)
             s = await db.get_settings(uid)
-            await wait.edit_text(f"<b>{_esc(acc['label'])}</b> save aur online ho gaya!", reply_markup=kb.main_kb(s, is_owner=is_owner), parse_mode=ParseMode.HTML)
+            try:
+                await wait.delete()
+            except Exception:
+                pass
+            await bot.send_message(msg.chat.id, f"<b>{_esc(acc['label'])}</b> save aur online ho gaya!", reply_markup=kb.main_kb(s, is_owner=is_owner), parse_mode=ParseMode.HTML)
         except Exception as e:
             try:
                 await tmp.stop()

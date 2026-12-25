@@ -1,5 +1,5 @@
 import inspect
-from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton
 
 try:
     from pyrogram.enums import ButtonStyle as _BTN_STYLE
@@ -9,7 +9,8 @@ except Exception:
 _BTN_PARAMS = set(inspect.signature(InlineKeyboardButton.__init__).parameters.keys())
 
 
-MENU_COLORS = False  # True karne par /start aur menus par colors wapas aa jayenge
+_RKM_PARAMS = set(inspect.signature(ReplyKeyboardMarkup.__init__).parameters.keys())
+MENU_COLORS = False
 
 
 def btn(text, data=None, url=None, style=None, keep_style=False):
@@ -51,15 +52,18 @@ def make_progress_bar(pos, dur, width=9):
 def main_kb(settings, is_owner=False):
     af = settings.get("auto_follow", True)
     rows = [
-        [btn("▶ ᴘʟᴀʏ ᴠᴏɪᴄᴇ", "nav:voices", style="success"), btn("＋ ᴀᴅᴅ ᴠᴏɪᴄᴇ", "nav:add_v", style="primary")],
-        [btn("◎ ꜰᴏʟʟᴏᴡ ᴍᴇ", "vc:follow", style="success"), btn("■ ꜱᴛᴏᴘ", "vc:stop", style="danger")],
-        [btn(f"⇄ ᴀᴜᴛᴏ-ꜰᴏʟʟᴏᴡ: {'ᴏɴ' if af else 'ᴏꜰꜰ'}", "vc:auto", style="success" if af else "danger"), btn("✖ ʟᴇᴀᴠᴇ ᴠᴄ", "vc:leave", style="danger")],
-        [btn("＋ ᴀᴅᴅ ᴀᴄᴄᴏᴜɴᴛ", "nav:add_acc", style="success"), btn("⚙ ᴍʏ ᴀᴄᴄᴏᴜɴᴛꜱ", "nav:acc", style="primary")],
-        [btn("🔗 ᴀᴅᴅ ɢʀᴏᴜᴘ", "vc:add_g", style="primary"), btn("📁 ʟᴏɢ ᴄʜᴀɴɴᴇʟ", "set:log", style="primary")],
+        [KeyboardButton("▶ Voices"), KeyboardButton("＋ Add Voice"), KeyboardButton("◎ Follow")],
+        [KeyboardButton("■ Stop"), KeyboardButton(f"⇄ Auto: {'ON' if af else 'OFF'}"), KeyboardButton("✖ Leave VC")],
+        [KeyboardButton("＋ Account"), KeyboardButton("⚙ Accounts"), KeyboardButton("🔗 Group")],
     ]
+    last = [KeyboardButton("📁 Log")]
     if is_owner:
-        rows.append([btn("👑 ᴀᴅᴍɪɴꜱ", "nav:admins", style="primary")])
-    return InlineKeyboardMarkup(rows)
+        last.append(KeyboardButton("👑 Admins"))
+    rows.append(last)
+    kw = {"resize_keyboard": True}
+    if "is_persistent" in _RKM_PARAMS:
+        kw["is_persistent"] = True
+    return ReplyKeyboardMarkup(rows, **kw)
 
 def quick_vc_kb():
     return InlineKeyboardMarkup([
@@ -139,10 +143,10 @@ def voices_kb(voices, page, per_page, delete_mode=False):
     buf = []
     for v in chunk:
         if delete_mode:
-            buf.append(btn(f"✕ {v['name'][:14]}", f"v:del:{v['_id']}", style="danger"))
+            buf.append(btn(f"✕ {v['name'][:9]}", f"v:del:{v['_id']}", style="danger"))
         else:
-            buf.append(btn(v["name"][:16], f"v:open:{v['_id']}", style="success"))
-        if len(buf) == 2:
+            buf.append(btn(v["name"][:11], f"v:open:{v['_id']}", style="success"))
+        if len(buf) == 3:
             rows.append(buf)
             buf = []
     if buf:
