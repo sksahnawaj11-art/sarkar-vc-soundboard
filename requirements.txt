@@ -5,3 +5,6 @@ motor
 pymongo
 cryptography
 python-dotenv
+yt-dlp
+aiohttp
+youtube-search-python
