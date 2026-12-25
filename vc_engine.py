@@ -1080,7 +1080,7 @@ class VCEngine:
             return False, ff_err
 
         mtype = "video" if track.get("mode") == "video" else "audio"
-        from youtube import download_shruti_media
+        from yt_helper import download_shruti_media
         path, err = await download_shruti_media(
             track.get("vid") or track.get("url") or "",
             media_type=mtype,
