@@ -1232,7 +1232,7 @@ async def _play_next_or_autoplay(uid: int, aid: str, prev_vid: str = "", chat_id
         if track:
             track["mode"] = "audio"
             track["by"] = "AUTOPLAY"
-            ok, m = await engine.play_yt_track(uid, track, aid=aid)
+            ok, m = await _play_yt_with_auto_ctx(uid, track, aid=aid, is_auto_event=is_auto_event)
             if _AUTO_GEN.get(uid, 0) != gen:
                 await _delete_wait(wait)
                 return False, "Cancelled"
@@ -1448,6 +1448,11 @@ async def _track_end_watcher():
             print(f"[AUTO] watcher err {type(e).__name__}: {e}")
 
 async def _start_yt_track(uid: int, query: str, mode: str = "audio", chat_id: int = None, by_name: str = ""):
+    _ok_vc, _vc_cid, _vc_err = await _require_user_in_vc(uid, hint_chat_id=chat_id)
+    if not _ok_vc:
+        await bot.send_message(chat_id, _fmt_vc_html(_vc_err), parse_mode=ParseMode.HTML)
+        return
+    await _sync_target_group(uid, _vc_cid)
     uid = int(uid)
     await _is_yt_autoplay(uid)
     await _is_stay_vc(uid)
@@ -1839,6 +1844,8 @@ async def on_cb(_, cb):
     uid = cb.from_user.id
     is_owner = (uid == int(OWNER_ID))
     data = cb.data or ""
+    if not await _guard_play_cb(cb, uid, data):
+        return
     if data == "noop":
         await cb.answer()
         return
@@ -2884,6 +2891,444 @@ def _install_stay_vc_guard():
             bot._sarkar_send_v2 = True
             print("[STAY_VC] auto_follow notify guard active")
 # === SARKAR STAY_VC V2 GUARD END ===
+
+
+# === SARKAR USER VC TARGET GUARD START ===
+import asyncio
+import contextvars
+import functools
+import inspect
+import time
+from pyrogram import raw
+
+_IN_AUTO_NEXT = contextvars.ContextVar("_IN_AUTO_NEXT", default=False)
+_PLAY_EXACT_CBS = {"yt:play", "yt:replay", "yt:skip"}
+_PLAY_PREFIX_CBS = ("v:open:", "p:play:", "p:replay:", "yt:qplay:")
+_GROUP_SETTING_KEYS = (
+    "active_group", "active_chat", "group_id", "chat_id",
+    "target_chat", "target_group", "vc_chat", "vc_group",
+)
+
+
+def _fmt_vc_html(text: str) -> str:
+    if "kb" in globals() and hasattr(kb, "small_caps_html"):
+        try:
+            return kb.small_caps_html(text)
+        except Exception:
+            pass
+    return text
+
+
+def _to_neg_chat_id(val):
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        n = int(str(val).strip())
+        return n if n < 0 else None
+    except Exception:
+        return None
+
+
+def _to_pos_user_id(val):
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        n = int(str(val).strip())
+        return n if n > 0 else None
+    except Exception:
+        return None
+
+
+def _collect_userbot_clients(uid: int, accs: list):
+    tracker_aids = {str(a.get("_id")) for a in accs if a.get("role") == "tracker" and a.get("_id") is not None}
+    player_aids = {str(a.get("_id")) for a in accs if a.get("role") == "player" and a.get("_id") is not None}
+    acc_owner = {str(k): int(v) for k, v in dict(getattr(engine, "acc_owner", {})).items() if v is not None}
+    uid_int = int(uid)
+
+    found = []
+    seen_obj = set()
+    seen_cli = set()
+
+    def _is_pyro_userbot(obj):
+        if obj is None or obj is bot:
+            return False
+        if not (callable(getattr(obj, "invoke", None)) and callable(getattr(obj, "resolve_peer", None))):
+            return False
+        if not getattr(obj, "is_connected", False):
+            return False
+        if getattr(obj, "bot_token", None):
+            return False
+        me = getattr(obj, "me", None)
+        if me is not None and getattr(me, "is_bot", False):
+            return False
+        return True
+
+    def _walk(obj, depth: int, bound_aid):
+        if obj is None or depth > 3 or id(obj) in seen_obj:
+            return
+        if obj is bot or obj is db or obj is yt_mgr:
+            return
+        if isinstance(obj, (int, float, str, bytes, bool, range, type)):
+            return
+        if inspect.ismodule(obj) or inspect.isfunction(obj) or inspect.ismethod(obj):
+            return
+        seen_obj.add(id(obj))
+
+        # Pehle Pyrogram Client check karo (cls_mod filter se pehle)
+        if _is_pyro_userbot(obj):
+            if id(obj) not in seen_cli:
+                seen_cli.add(id(obj))
+                aid_s = str(bound_aid) if bound_aid is not None else ""
+                owner = acc_owner.get(aid_s)
+                if owner is None or owner == uid_int:
+                    prio = 0 if aid_s in tracker_aids else (1 if aid_s in player_aids else 2)
+                    found.append((prio, aid_s, obj))
+            return
+
+        if isinstance(obj, dict):
+            for k, v in list(obj.items()):
+                ks = str(k)
+                nxt_aid = ks if (ks in acc_owner or ks in tracker_aids or ks in player_aids) else bound_aid
+                _walk(v, depth + 1, nxt_aid)
+            return
+        if isinstance(obj, (list, tuple, set)):
+            for v in list(obj):
+                _walk(v, depth + 1, bound_aid)
+            return
+
+        cls_mod = str(getattr(type(obj), "__module__", "") or "")
+        if cls_mod.startswith(("pyrogram", "pymongo", "motor", "PIL", "urllib", "aiohttp", "asyncio", "json", "re")):
+            return
+        d = getattr(obj, "__dict__", None)
+        if isinstance(d, dict):
+            for k, v in list(d.items()):
+                if str(k).startswith("__"):
+                    continue
+                _walk(v, depth + 1, bound_aid)
+
+    _walk(engine, 0, None)
+    found.sort(key=lambda x: x[0])
+    return found, tracker_aids, player_aids
+
+
+async def _collect_candidate_chats(uid: int, settings: dict, hint_chat_id, tracker_aids: set, player_aids: set):
+    chats = []
+    seen = set()
+
+    def _add(val):
+        cid = _to_neg_chat_id(val)
+        if cid is not None and cid not in seen:
+            seen.add(cid)
+            chats.append(cid)
+
+    _add(hint_chat_id)
+
+    for k, v in (settings or {}).items():
+        kl = str(k).lower()
+        if any(skip in kl for skip in ("log", "channel", "dump", "storage")):
+            continue
+        if any(tok in kl for tok in ("group", "chat", "vc")):
+            _add(v)
+
+    for mname in ("list_groups", "get_groups"):
+        fn = getattr(db, mname, None)
+        if callable(fn):
+            try:
+                res = fn(uid)
+                if inspect.isawaitable(res):
+                    res = await res
+                for item in (res or []):
+                    if isinstance(item, dict):
+                        for gk in ("chat_id", "group_id", "_id", "id"):
+                            _add(item.get(gk))
+                    else:
+                        _add(item)
+            except Exception:
+                pass
+
+    all_aids = tracker_aids | player_aids
+    for attr_nm, val in list(getattr(engine, "__dict__", {}).items()):
+        if not isinstance(val, dict):
+            continue
+        al = str(attr_nm).lower()
+        if any(t in al for t in ("chat", "group", "vc")) and "log" not in al:
+            for k, v in list(val.items()):
+                if str(k) in all_aids:
+                    _add(v)
+
+    last_ch = globals().get("_LAST_YT_CHAT", {}).get(int(uid))
+    _add(last_ch)
+    return chats
+
+
+async def _check_user_in_call(client, chat_id: int, target_ids: set) -> str:
+    try:
+        peer = await client.resolve_peer(int(chat_id))
+        if isinstance(peer, raw.types.InputPeerChannel):
+            in_ch = raw.types.InputChannel(channel_id=peer.channel_id, access_hash=peer.access_hash)
+            full = await client.invoke(raw.functions.channels.GetFullChannel(channel=in_ch))
+        elif isinstance(peer, raw.types.InputChannel):
+            full = await client.invoke(raw.functions.channels.GetFullChannel(channel=peer))
+        elif isinstance(peer, raw.types.InputPeerChat):
+            full = await client.invoke(raw.functions.messages.GetFullChat(chat_id=peer.chat_id))
+        else:
+            return "no_call"
+
+        call = getattr(getattr(full, "full_chat", None), "call", None)
+        if call is None:
+            return "no_call"
+
+        offset = ""
+        for _ in range(3):
+            res = await client.invoke(
+                raw.functions.phone.GetGroupParticipants(
+                    call=call,
+                    ids=[],
+                    sources=[],
+                    offset=offset,
+                    limit=100,
+                )
+            )
+            parts = getattr(res, "participants", None) or []
+            for p in parts:
+                if getattr(p, "left", False):
+                    continue
+                p_uid = getattr(getattr(p, "peer", None), "user_id", None)
+                if p_uid is not None and int(p_uid) in target_ids:
+                    return "in_vc"
+            nxt = getattr(res, "next_offset", "") or ""
+            if not nxt or nxt == offset or len(parts) < 100:
+                break
+            offset = nxt
+        return "call_without_user"
+    except Exception as e:
+        el = f"{type(e).__name__}: {e}".lower()
+        if any(k in el for k in ("groupcall_invalid", "call_not_found")):
+            return "no_call"
+        return "error"
+
+
+async def _find_user_active_vc(uid: int, hint_chat_id=None):
+    uid_int = int(uid)
+    try:
+        accs = await db.list_accounts(uid_int)
+    except Exception:
+        accs = []
+    try:
+        settings = await db.get_settings(uid_int)
+    except Exception:
+        settings = {}
+
+    clients_info, tracker_aids, player_aids = _collect_userbot_clients(uid_int, accs)
+    if not clients_info:
+        return None, "no_client"
+
+    # Target sirf user ki apni ID / Main Tracker ID — Assistant ID kabhi nahi
+    target_ids = {uid_int}
+    for a in accs:
+        if a.get("role") == "tracker":
+            for fk in ("user_id", "tg_id", "account_id", "peer_id"):
+                tid = _to_pos_user_id(a.get(fk))
+                if tid:
+                    target_ids.add(tid)
+    for prio, aid_s, cli in clients_info:
+        if prio == 0:
+            me = getattr(cli, "me", None)
+            if me is None:
+                try:
+                    me = await cli.get_me()
+                except Exception:
+                    me = None
+            if me is not None and getattr(me, "id", None) and not getattr(me, "is_bot", False):
+                target_ids.add(int(me.id))
+
+    candidates = await _collect_candidate_chats(uid_int, settings, hint_chat_id, tracker_aids, player_aids)
+    saw_other_call = False
+    checked_chats = set()
+
+    for cid in candidates:
+        checked_chats.add(cid)
+        for prio, aid_s, cli in clients_info:
+            st = await _check_user_in_call(cli, cid, target_ids)
+            if st == "in_vc":
+                print(f"[VC_TARGET] user in VC uid={uid_int} target={sorted(target_ids)} chat={cid} via={aid_s}")
+                return cid, "ok"
+            if st == "call_without_user":
+                saw_other_call = True
+                break
+            if st == "no_call":
+                break
+
+    # Fallback: tracker/player dialogs scan (agar group saved list se alag ho)
+    async def _scan_dialogs():
+        nonlocal saw_other_call
+        scanned = 0
+        for prio, aid_s, cli in clients_info[:2]:
+            try:
+                async for dlg in cli.get_dialogs(limit=25):
+                    ch = getattr(dlg, "chat", None)
+                    if not ch:
+                        continue
+                    ctype = str(getattr(ch, "type", "")).lower()
+                    if "group" not in ctype:
+                        continue
+                    cid = _to_neg_chat_id(getattr(ch, "id", None))
+                    if cid is None or cid in checked_chats:
+                        continue
+                    checked_chats.add(cid)
+                    scanned += 1
+                    st = await _check_user_in_call(cli, cid, target_ids)
+                    if st == "in_vc":
+                        print(f"[VC_TARGET] dialog match uid={uid_int} chat={cid} via={aid_s}")
+                        return cid
+                    if st == "call_without_user":
+                        saw_other_call = True
+                    if scanned >= 15:
+                        return None
+            except Exception:
+                continue
+        return None
+
+    try:
+        found = await asyncio.wait_for(_scan_dialogs(), timeout=8.0)
+        if found is not None:
+            return found, "ok"
+    except Exception:
+        pass
+
+    print(f"[VC_TARGET] NOT in VC uid={uid_int} target={sorted(target_ids)} saw_other={saw_other_call} checked={len(checked_chats)}")
+    return None, ("user_not_in_vc" if saw_other_call else "no_vc")
+
+
+async def _sync_target_group(uid: int, chat_id: int):
+    uid_int = int(uid)
+    cid = _to_neg_chat_id(chat_id)
+    if cid is None:
+        return
+    if "_LAST_YT_CHAT" in globals():
+        globals()["_LAST_YT_CHAT"][uid_int] = cid
+    try:
+        s = await db.get_settings(uid_int)
+        updates = {}
+        for k in _GROUP_SETTING_KEYS:
+            if k in s and _to_neg_chat_id(s.get(k)) != cid:
+                updates[k] = cid
+        if updates:
+            await db.update_settings(uid_int, **updates)
+            print(f"[VC_TARGET] synced target group uid={uid_int} -> {updates}")
+    except Exception as e:
+        print(f"[VC_TARGET] sync err: {e}")
+
+
+async def _require_user_in_vc(uid: int, hint_chat_id=None):
+    found_cid, reason = await _find_user_active_vc(uid, hint_chat_id=hint_chat_id)
+    if found_cid is not None:
+        return True, found_cid, ""
+
+    # Stale state saaf karo agar assistant bhi VC mein nahi hai
+    try:
+        any_in_vc = False
+        for a, ow in list(getattr(engine, "acc_owner", {}).items()):
+            if int(ow) == int(uid) and getattr(engine, "in_vc", {}).get(a):
+                any_in_vc = True
+                break
+        if not any_in_vc and "_clear_yt_state_sync" in globals():
+            _clear_yt_state_sync(int(uid))
+    except Exception:
+        pass
+
+    if reason == "no_client":
+        return False, None, (
+            "✖ <b>ᴋᴏɪ ᴀᴄᴄᴏᴜɴᴛ ᴏɴʟɪɴᴇ ɴᴀʜɪ ʜᴀɪ</b>\n"
+            "<blockquote>▸ ᴘᴇʜʟᴇ ᴀᴘɴᴀ ᴍᴀɪɴ ᴛʀᴀᴄᴋᴇʀ / ᴠᴄ ᴊᴏɪɴᴇʀ ᴀᴄᴄᴏᴜɴᴛ ᴀᴅᴅ ᴋᴀʀᴏ.</blockquote>"
+        )
+    if reason == "user_not_in_vc":
+        return False, None, (
+            "✖ <b>ᴀᴀᴘᴋɪ ɪᴅ ɪꜱ ᴠᴄ ᴍᴇɪɴ ᴀᴄᴛɪᴠᴇ ɴᴀʜɪ ʜᴀɪ</b>\n"
+            "<blockquote>▸ ᴘᴇʜʟᴇ ᴀᴘɴɪ ɪᴅ ꜱᴇ ɢʀᴏᴜᴘ ᴠᴄ ᴊᴏɪɴ ᴋᴀʀᴏ, ᴛᴀʙʜɪ ᴘʟᴀʏ ʜᴏɢᴀ.</blockquote>"
+        )
+    return False, None, (
+        "✖ <b>ᴋᴏɪ ᴠᴄ ᴀᴄᴛɪᴠᴇ ɴᴀʜɪ ʜᴀɪ</b>\n"
+        "<blockquote>▸ ᴘᴇʜʟᴇ ᴀᴘɴɪ ɪᴅ ꜱᴇ ᴋɪꜱɪ ɢʀᴏᴜᴘ ᴠᴄ ᴍᴇɪɴ ᴊᴀᴏ, ᴛᴀʙʜɪ ᴘʟᴀʏ ʜᴏɢᴀ.</blockquote>"
+    )
+
+
+async def _guard_play_cb(cb, uid: int, data: str) -> bool:
+    d = str(data or "")
+    if d not in _PLAY_EXACT_CBS and not d.startswith(_PLAY_PREFIX_CBS):
+        return True
+    chat_id = getattr(getattr(cb, "message", None), "chat", None)
+    hint = getattr(chat_id, "id", None)
+    ok_vc, found_cid, err_html = await _require_user_in_vc(uid, hint_chat_id=hint)
+    if ok_vc:
+        await _sync_target_group(uid, found_cid)
+        return True
+    try:
+        await cb.answer("VC mein aapki ID active nahi hai! Pehle VC join karo.", show_alert=True)
+    except Exception:
+        try:
+            await _toast(cb, "Pehle VC join karo!")
+        except Exception:
+            pass
+    if hint is not None:
+        try:
+            await bot.send_message(hint, _fmt_vc_html(err_html), parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+    return False
+
+
+async def _play_yt_with_auto_ctx(uid: int, track: dict, aid=None, is_auto_event: bool = False, **kwargs):
+    allow_auto = False
+    if is_auto_event and aid:
+        in_vc = bool(getattr(engine, "in_vc", {}).get(aid, False))
+        keep_fn = globals().get("_should_keep_vc_for_uid")
+        if in_vc and callable(keep_fn) and keep_fn(int(uid), aid):
+            allow_auto = True
+    if allow_auto:
+        tok = _IN_AUTO_NEXT.set(True)
+        try:
+            return await engine.play_yt_track(uid, track, aid=aid, **kwargs)
+        finally:
+            _IN_AUTO_NEXT.reset(tok)
+    return await engine.play_yt_track(uid, track, aid=aid, **kwargs)
+
+
+def _install_vc_target_guard():
+    if getattr(engine, "_sarkar_vc_target_v1", False):
+        return
+    wrapped = []
+    for mname in ("play_yt_track", "play_voice"):
+        orig = getattr(engine, mname, None)
+        if not callable(orig) or not inspect.iscoroutinefunction(orig):
+            continue
+        if getattr(orig, "_sarkar_vc_target_guarded", False):
+            continue
+
+        def _mk_pg(fn, fn_name):
+            @functools.wraps(fn)
+            async def _pg(*args, **kwargs):
+                if _IN_AUTO_NEXT.get():
+                    return await fn(*args, **kwargs)
+                uid_val = kwargs.get("uid")
+                if uid_val is None and args and isinstance(args[0], int) and args[0] > 0:
+                    uid_val = args[0]
+                if uid_val is not None:
+                    ok_vc, found_cid, _ = await _require_user_in_vc(int(uid_val))
+                    if not ok_vc:
+                        print(f"[VC_TARGET] blocked engine.{fn_name}(uid={uid_val})")
+                        return False, "Aapki ID kisi VC mein active nahi hai — pehle VC join karo."
+                    if found_cid is not None:
+                        await _sync_target_group(int(uid_val), found_cid)
+                return await fn(*args, **kwargs)
+            _pg._sarkar_vc_target_guarded = True
+            return _pg
+
+        setattr(engine, mname, _mk_pg(orig, mname))
+        wrapped.append(mname)
+    engine._sarkar_vc_target_v1 = True
+    print(f"[VC_TARGET] guard installed on: {wrapped}")
+# === SARKAR USER VC TARGET GUARD END ===
 
 
 async def main():
