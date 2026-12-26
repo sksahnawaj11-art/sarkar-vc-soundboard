@@ -1,3 +1,5 @@
+import functools
+import sys
 import asyncio
 import html
 import inspect
@@ -284,7 +286,7 @@ async def _build_yt_view(uid: int, track: dict, status_tag: str = "", by_name: s
             "<blockquote>ɢᴀᴀɴᴇ ᴋᴀ ɴᴀᴀᴍ ʏᴀ ʟɪɴᴋ ʙʜᴇᴊᴏ (<code>/play</code> ʏᴀ <code>/vplay</code>).\n"
             "ᴀᴜᴛᴏᴘʟᴀʏ ᴏɴ ʀᴀᴋʜɴᴇ ᴘᴀʀ ʀᴀɴᴅᴏᴍ ꜱᴀᴠᴇᴅ ᴠᴏɪᴄᴇ ᴄʟɪᴘ ʙʜɪ ᴄʜᴀʟᴇɢɪ!</blockquote>"
         )
-        return cap, kb.yt_kb(False, autoplay_on=ap_on), None
+        return cap, kb.yt_kb(False, autoplay_on=ap_on, stay_vc_on=(await _is_stay_vc(uid))), None
     vid = str(track.get("vid") or "")
     yt_url = track.get("url") or (f"https://www.youtube.com/watch?v={vid}" if vid else "")
     dur_str = kb.fmt_time(dur) if dur > 0 else (track.get("duration") or "--:--")
@@ -292,7 +294,7 @@ async def _build_yt_view(uid: int, track: dict, status_tag: str = "", by_name: s
     st_lbl = status_tag or ("PAUSED" if paused else ("LIVE" if running else "QUEUED"))
     header = "STREAMING VIDEO" if track.get("mode") == "video" else "STREAMING"
     cap = _streaming_caption(track.get("title"), dur_str, by_lbl, yt_url=yt_url, header=header, status_tag=st_lbl)
-    mk = kb.yt_kb(running=running, paused=paused, pos=pos, dur=dur, loop_on=loop_on, autoplay_on=ap_on, yt_url=yt_url, has_queue=bool(yt_mgr.get_queue(uid)))
+    mk = kb.yt_kb(running=running, paused=paused, pos=pos, dur=dur, loop_on=loop_on, autoplay_on=ap_on, yt_url=yt_url, has_queue=bool(yt_mgr.get_queue(uid)), stay_vc_on=(await _is_stay_vc(uid)))
     return cap, mk, {"pos": pos, "dur": dur, "paused": paused, "loop": loop_on, "ap": ap_on, "running": running, "vid": f"yt:{track.get('mode','audio')}:{vid}"}
 
 
@@ -461,6 +463,125 @@ async def _set_yt_autoplay(uid: int, val: bool):
             await db.update_settings(uid, autoplay=b)
         except Exception:
             pass
+
+
+
+# === STAY VC TOGGLE & AUTO-FOLLOW GUARD ===
+_STAY_VC_PREF = {}
+
+
+def _is_stay_vc_sync(uid: int) -> bool:
+    return bool(_STAY_VC_PREF.get(int(uid), False))
+
+
+async def _is_stay_vc(uid: int) -> bool:
+    uid = int(uid)
+    if uid in _STAY_VC_PREF:
+        return bool(_STAY_VC_PREF[uid])
+    try:
+        s = await db.get_settings(uid)
+        val = bool(s.get("stay_vc", False))
+    except Exception:
+        val = False
+    _STAY_VC_PREF[uid] = val
+    return val
+
+
+async def _set_stay_vc(uid: int, val: bool):
+    uid = int(uid)
+    b = bool(val)
+    _STAY_VC_PREF[uid] = b
+    try:
+        await db.update_settings(uid, stay_vc=b)
+    except Exception as e:
+        print(f"[STAY_VC] db save err: {e}")
+
+
+def _caller_is_autofollow() -> bool:
+    try:
+        f = sys._getframe(2)
+        for _ in range(10):
+            if f is None:
+                break
+            nm = str(f.f_code.co_name or "").lower()
+            if "auto_follow" in nm:
+                return True
+            f = f.f_back
+    except Exception:
+        pass
+    return False
+
+
+def _extract_uid_for_guard(args, kwargs):
+    for k in ("uid", "owner_id", "user_id"):
+        if kwargs.get(k) is not None:
+            try:
+                return int(kwargs[k])
+            except Exception:
+                pass
+    aid = kwargs.get("aid")
+    if aid and aid in getattr(engine, "acc_owner", {}):
+        return int(engine.acc_owner[aid])
+    for a in args:
+        if isinstance(a, int) and a > 10000:
+            return a
+        if isinstance(a, str) and a in getattr(engine, "acc_owner", {}):
+            return int(engine.acc_owner[a])
+    return None
+
+
+def _is_player_active_for_uid(uid: int, aid=None) -> bool:
+    try:
+        if aid:
+            if getattr(engine, "playing", {}).get(aid):
+                return True
+            if aid in globals().get("_ACTIVE_YT_TRACK", {}):
+                return True
+        for a, ow in list(getattr(engine, "acc_owner", {}).items()):
+            if int(ow) == int(uid):
+                if getattr(engine, "playing", {}).get(a) or a in globals().get("_ACTIVE_YT_TRACK", {}):
+                    return True
+        if yt_mgr.get_current(int(uid)):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _install_stay_vc_guard():
+    if getattr(engine, "_stay_vc_guarded", False):
+        return
+    wrapped = []
+    skip_names = {"auto_follow_loop", "play_yt_track", "play_voice", "toggle_loop", "get_position"}
+    for name in dir(engine):
+        if name.startswith("_") or name in skip_names:
+            continue
+        low = name.lower()
+        is_stop_leave = (name == "stop_audio") or ("leave" in low) or ("disconnect" in low)
+        is_switch = ("join" in low) or ("follow" in low) or ("switch" in low) or ("move" in low)
+        if not (is_stop_leave or is_switch):
+            continue
+        attr = getattr(engine, name, None)
+        if not callable(attr) or not inspect.iscoroutinefunction(attr):
+            continue
+
+        def _make_wrap(fn, fn_name, stop_leave_flag):
+            @functools.wraps(fn)
+            async def _guarded(*args, **kwargs):
+                if _caller_is_autofollow():
+                    uid = _extract_uid_for_guard(args, kwargs)
+                    aid = kwargs.get("aid") or (args[1] if len(args) > 1 and isinstance(args[1], str) else None)
+                    if uid is not None and _is_stay_vc_sync(uid):
+                        if stop_leave_flag or _is_player_active_for_uid(uid, aid):
+                            print(f"[STAY_VC] blocked auto_follow -> {fn_name}(uid={uid}, aid={aid})")
+                            return None if fn_name == "stop_audio" else (True, "stay_vc_on")
+                return await fn(*args, **kwargs)
+            return _guarded
+
+        setattr(engine, name, _make_wrap(attr, name, is_stop_leave))
+        wrapped.append(name)
+    engine._stay_vc_guarded = True
+    print(f"[STAY_VC] guard installed on: {wrapped}")
 
 
 def _dur_to_sec(dur_str) -> float:
@@ -786,6 +907,7 @@ def _is_aid_yt(uid: int, aid: str) -> bool:
 
 
 async def _mark_yt_active(uid: int, track: dict, chat_id=None):
+    await _is_stay_vc(uid)
     uid = int(uid)
     if chat_id is not None:
         _LAST_YT_CHAT[uid] = int(chat_id)
@@ -1108,7 +1230,7 @@ async def _start_yt_track(uid: int, query: str, mode: str = "audio", chat_id: in
         track, s_err = res if isinstance(res, tuple) else (res, "Not found")
 
     if not track:
-        await wait.edit_text(f"✖ <b>ɢᴀᴀɴᴀ ɴᴀʜɪ ᴍɪʟᴀ</b>\n<code>{_esc(s_err)}</code>", reply_markup=kb.yt_kb(False), parse_mode=ParseMode.HTML)
+        await wait.edit_text(f"✖ <b>ɢᴀᴀɴᴀ ɴᴀʜɪ ᴍɪʟᴀ</b>\n<code>{_esc(s_err)}</code>", reply_markup=kb.yt_kb(False, stay_vc_on=(await _is_stay_vc(uid))), parse_mode=ParseMode.HTML)
         return
     track["mode"] = mode
     track["by"] = by_name or await _get_user_name(uid, "Sarkar")
@@ -1135,7 +1257,7 @@ async def _start_yt_track(uid: int, query: str, mode: str = "audio", chat_id: in
         )
         await wait.edit_text(
             kb.small_caps_html(cap),
-            reply_markup=kb.yt_queue_kb(True, bool(q), queue=q, autoplay_on=(await _is_yt_autoplay(uid))),
+            reply_markup=kb.yt_queue_kb(True, bool(q), queue=q, autoplay_on=(await _is_yt_autoplay(uid)), stay_vc_on=(await _is_stay_vc(uid))),
             parse_mode=ParseMode.HTML,
             disable_web_page_preview=True,
         )
@@ -1153,7 +1275,7 @@ async def _start_yt_track(uid: int, query: str, mode: str = "audio", chat_id: in
         return
     if not ok:
         yt_mgr.current.pop(int(uid), None)
-        await wait.edit_text(f"♪ <b>{_esc(track['title'])}</b>\n✖ <b>ᴇʀʀᴏʀ:</b> <code>{_esc(m)}</code>", reply_markup=kb.yt_kb(False), parse_mode=ParseMode.HTML)
+        await wait.edit_text(f"♪ <b>{_esc(track['title'])}</b>\n✖ <b>ᴇʀʀᴏʀ:</b> <code>{_esc(m)}</code>", reply_markup=kb.yt_kb(False, stay_vc_on=(await _is_stay_vc(uid))), parse_mode=ParseMode.HTML)
         return
     _push_recent(_RECENT_YT, uid, track.get("vid", ""))
     _LAST_YT_SEED[int(uid)] = {"vid": str(track.get("vid") or ""), "title": str(track.get("title") or "")}
@@ -1426,7 +1548,7 @@ async def cmd_queue(_, msg):
     lines = [f"<b>Now:</b> {_esc(cur['title'])} (<code>{_esc(cur['duration'])}</code>)" if cur else "<b>Now:</b> None"]
     for i, t in enumerate(q[:12], 1):
         lines.append(f"{i}. {_esc(t['title'])} (<code>{_esc(t['duration'])}</code>)")
-    await bot.send_message(chat_id, "📋 <b>ǫᴜᴇᴜᴇ</b>\n<blockquote>" + "\n".join(lines) + "</blockquote>", reply_markup=kb.yt_queue_kb(bool(cur), bool(q), queue=q, autoplay_on=(await _is_yt_autoplay(uid))), parse_mode=ParseMode.HTML)
+    await bot.send_message(chat_id, "📋 <b>ǫᴜᴇᴜᴇ</b>\n<blockquote>" + "\n".join(lines) + "</blockquote>", reply_markup=kb.yt_queue_kb(bool(cur), bool(q), queue=q, autoplay_on=(await _is_yt_autoplay(uid)), stay_vc_on=(await _is_stay_vc(uid))), parse_mode=ParseMode.HTML)
 
 
 @bot.on_message(ALLOWED_DM & filters.command(["follow"]))
@@ -1697,6 +1819,37 @@ async def on_cb(_, cb):
             if uid in LIVE_MSG and LIVE_MSG[uid]["msg_id"] == cb.message.id:
                 LIVE_MSG[uid]["cap_sig"] = cap
                 LIVE_MSG[uid]["bar_sig"] = None
+    elif data == "yt:stay":
+        nxt = not (await _is_stay_vc(uid))
+        await _set_stay_vc(uid, nxt)
+        await _toast(cb, "Stay VC: ON — VC leave par bhi play rahega" if nxt else "Stay VC: OFF — VC leave par band hoga")
+        cur = yt_mgr.get_current(uid)
+        q = yt_mgr.get_queue(uid)
+        msg_txt = (cb.message.text or cb.message.caption or "").lower()
+        is_q_msg = ("ǫᴜᴇᴜᴇ" in msg_txt) or ("queue" in msg_txt)
+        if not is_q_msg and getattr(cb.message, "reply_markup", None):
+            for row in (cb.message.reply_markup.inline_keyboard or []):
+                for btn_obj in row:
+                    cd = str(getattr(btn_obj, "callback_data", "") or "")
+                    if cd in ("yt:clear_q", "yt:back_player") or cd.startswith("yt:qplay:"):
+                        is_q_msg = True
+                        break
+                if is_q_msg:
+                    break
+        if is_q_msg:
+            await _update_markup_keep_media(
+                cb.message,
+                kb.yt_queue_kb(bool(cur), bool(q), queue=q, autoplay_on=(await _is_yt_autoplay(uid)), stay_vc_on=nxt),
+            )
+        elif cur:
+            cap, mk, _ = await _build_yt_view(uid, cur)
+            await _update_markup_keep_media(cb.message, mk, caption=cap)
+            if uid in LIVE_MSG and LIVE_MSG[uid]["msg_id"] == cb.message.id:
+                LIVE_MSG[uid]["cap_sig"] = cap
+                LIVE_MSG[uid]["bar_sig"] = None
+        else:
+            cap, mk, _ = await _build_yt_view(uid, None)
+            await _edit_card_cb(cb, cap, mk)
     elif data == "yt:autoplay":
         nxt = not (await _is_yt_autoplay(uid))
         await _set_yt_autoplay(uid, nxt)
@@ -1719,7 +1872,7 @@ async def on_cb(_, cb):
         if is_q_msg:
             await _update_markup_keep_media(
                 cb.message,
-                kb.yt_queue_kb(bool(cur), bool(q), queue=q, autoplay_on=nxt),
+                kb.yt_queue_kb(bool(cur), bool(q), queue=q, autoplay_on=nxt, stay_vc_on=(await _is_stay_vc(uid))),
             )
         elif cur:
             cap, mk, _ = await _build_yt_view(uid, cur)
@@ -1772,7 +1925,7 @@ async def on_cb(_, cb):
         await _toast(cb, "Queue cleared!")
         cur = yt_mgr.get_current(uid)
         now_txt = f"Now: {_esc(cur['title'])}" if cur else "Now: None"
-        await _edit_card_cb(cb, f"📋 <b>ǫᴜᴇᴜᴇ</b>\n<blockquote>{now_txt}\nQueue khali hai.</blockquote>", kb.yt_queue_kb(bool(cur), False, autoplay_on=(await _is_yt_autoplay(uid))))
+        await _edit_card_cb(cb, f"📋 <b>ǫᴜᴇᴜᴇ</b>\n<blockquote>{now_txt}\nQueue khali hai.</blockquote>", kb.yt_queue_kb(bool(cur), False, autoplay_on=(await _is_yt_autoplay(uid)), stay_vc_on=(await _is_stay_vc(uid))))
     elif data == "yt:back_player":
         cur = yt_mgr.get_current(uid)
         if cur:
@@ -1799,7 +1952,7 @@ async def on_cb(_, cb):
         lines = [f"<b>Now:</b> {_esc(cur['title'])} (<code>{_esc(cur['duration'])}</code>)" if cur else "<b>Now:</b> None"]
         for i, t in enumerate(q[:12], 1):
             lines.append(f"{i}. {_esc(t['title'])} (<code>{_esc(t['duration'])}</code>)")
-        await _edit_card_cb(cb, "📋 <b>ǫᴜᴇᴜᴇ</b>\n<blockquote>" + "\n".join(lines) + "</blockquote>", kb.yt_queue_kb(bool(cur), bool(q), queue=q, autoplay_on=(await _is_yt_autoplay(uid))))
+        await _edit_card_cb(cb, "📋 <b>ǫᴜᴇᴜᴇ</b>\n<blockquote>" + "\n".join(lines) + "</blockquote>", kb.yt_queue_kb(bool(cur), bool(q), queue=q, autoplay_on=(await _is_yt_autoplay(uid)), stay_vc_on=(await _is_stay_vc(uid))))
 
     # --- Accounts & Settings ---
     elif data in ("acc:add_pl", "acc:add_tr"):
@@ -2422,7 +2575,7 @@ async def on_cb(_, cb):
         await _toast(cb, "Queue cleared!")
         cur = yt_mgr.get_current(uid)
         now_txt = f"Now: {_esc(cur['title'])}" if cur else "Now: None"
-        await _edit_card_cb(cb, f"📋 <b>ǫᴜᴇᴜᴇ</b>\n<blockquote>{now_txt}\nQueue khali hai.</blockquote>", kb.yt_queue_kb(bool(cur), False, autoplay_on=(await _is_yt_autoplay(uid))))
+        await _edit_card_cb(cb, f"📋 <b>ǫᴜᴇᴜᴇ</b>\n<blockquote>{now_txt}\nQueue khali hai.</blockquote>", kb.yt_queue_kb(bool(cur), False, autoplay_on=(await _is_yt_autoplay(uid)), stay_vc_on=(await _is_stay_vc(uid))))
     elif data == "yt:back_player":
         cur = yt_mgr.get_current(uid)
         if cur:
@@ -2437,7 +2590,7 @@ async def on_cb(_, cb):
         lines = [f"<b>Now:</b> {_esc(cur['title'])} (<code>{_esc(cur['duration'])}</code>)" if cur else "<b>Now:</b> None"]
         for i, t in enumerate(q[:12], 1):
             lines.append(f"{i}. {_esc(t['title'])} (<code>{_esc(t['duration'])}</code>)")
-        await _edit_card_cb(cb, "📋 <b>ǫᴜᴇᴜᴇ</b>\n<blockquote>" + "\n".join(lines) + "</blockquote>", kb.yt_queue_kb(bool(cur), bool(q), queue=q, autoplay_on=(await _is_yt_autoplay(uid))))
+        await _edit_card_cb(cb, "📋 <b>ǫᴜᴇᴜᴇ</b>\n<blockquote>" + "\n".join(lines) + "</blockquote>", kb.yt_queue_kb(bool(cur), bool(q), queue=q, autoplay_on=(await _is_yt_autoplay(uid)), stay_vc_on=(await _is_stay_vc(uid))))
 
     # --- Accounts & Settings ---
     elif data in ("acc:add_pl", "acc:add_tr"):

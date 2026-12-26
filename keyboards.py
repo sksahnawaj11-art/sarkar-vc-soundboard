@@ -164,7 +164,7 @@ def voice_saved_kb(vid):
     return player_kb(vid, 0, 0, False, False)
 
 
-def yt_kb(running=False, paused=False, pos=0, dur=0, loop_on=False, autoplay_on=True, yt_url="", has_queue=False):
+def yt_kb(running=False, paused=False, pos=0, dur=0, loop_on=False, autoplay_on=True, yt_url="", has_queue=False, stay_vc_on=False):
     if running:
         bar = make_progress_bar(pos, dur, width=9)
         return InlineKeyboardMarkup([
@@ -178,19 +178,24 @@ def yt_kb(running=False, paused=False, pos=0, dur=0, loop_on=False, autoplay_on=
             [
                 btn("⛔ ×", "yt:stop"),
                 btn(f"↻ ({'on' if loop_on else 'off'})", "yt:loop", style="primary"),
+            ],
+            [
                 btn(f"✨ auto ({'on' if autoplay_on else 'off'})", "yt:autoplay", style="success" if autoplay_on else None),
+                btn(f"📌 stay vc ({'on' if stay_vc_on else 'off'})", "yt:stay", style="success" if stay_vc_on else None),
             ],
         ])
     return InlineKeyboardMarkup([
         [
             btn("⏭", "yt:skip"),
             btn("⛔ ×", "yt:stop"),
+        ],
+        [
             btn(f"✨ auto ({'on' if autoplay_on else 'off'})", "yt:autoplay", style="success" if autoplay_on else None),
+            btn(f"📌 stay vc ({'on' if stay_vc_on else 'off'})", "yt:stay", style="success" if stay_vc_on else None),
         ],
     ])
 
-
-def yt_queue_kb(has_current=False, has_queue=False, queue=None, autoplay_on=True):
+def yt_queue_kb(has_current=False, has_queue=False, queue=None, autoplay_on=True, stay_vc_on=False):
     rows = []
     q_list = list(queue or [])
     if q_list:
@@ -205,14 +210,16 @@ def yt_queue_kb(has_current=False, has_queue=False, queue=None, autoplay_on=True
             rows.append(buf)
     if has_queue or q_list:
         rows.append([btn("× clear q", "yt:clear_q", style="danger"), btn("⏭ skip", "yt:skip", style="success")])
-    rows.append([btn(f"✨ auto ({'on' if autoplay_on else 'off'})", "yt:autoplay", style="success" if autoplay_on else None)])
+    rows.append([
+        btn(f"✨ auto ({'on' if autoplay_on else 'off'})", "yt:autoplay", style="success" if autoplay_on else None),
+        btn(f"📌 stay vc ({'on' if stay_vc_on else 'off'})", "yt:stay", style="success" if stay_vc_on else None),
+    ])
     nav_row = []
     if has_current:
         nav_row.append(btn("‹ player", "yt:back_player", style="primary"))
     nav_row.append(btn("⌂ menu", "nav:main"))
     rows.append(nav_row)
     return InlineKeyboardMarkup(rows)
-
 
 def voices_kb(voices, page, per_page, delete_mode=False):
     rows = []
