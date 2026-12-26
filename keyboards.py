@@ -110,7 +110,7 @@ def voice_saved_kb(vid):
     return player_kb(vid, 0, 0, False, False)
 
 
-def yt_kb(running=False, paused=False, pos=0, dur=0, loop_on=False, autoplay_on=False, yt_url="", has_queue=False):
+def yt_kb(running=False, paused=False, pos=0, dur=0, loop_on=False, autoplay_on=True, yt_url="", has_queue=False):
     if running:
         bar = make_progress_bar(pos, dur, width=9)
         return InlineKeyboardMarkup([
@@ -136,7 +136,7 @@ def yt_kb(running=False, paused=False, pos=0, dur=0, loop_on=False, autoplay_on=
     ])
 
 
-def yt_queue_kb(has_current=False, has_queue=False, queue=None):
+def yt_queue_kb(has_current=False, has_queue=False, queue=None, autoplay_on=True):
     rows = []
     q_list = list(queue or [])
     if q_list:
@@ -151,6 +151,7 @@ def yt_queue_kb(has_current=False, has_queue=False, queue=None):
             rows.append(buf)
     if has_queue or q_list:
         rows.append([btn("× clear q", "yt:clear_q", style="danger"), btn("⏭ skip", "yt:skip", style="success")])
+    rows.append([btn(f"✨ auto ({'on' if autoplay_on else 'off'})", "yt:autoplay", style="success" if autoplay_on else None)])
     nav_row = []
     if has_current:
         nav_row.append(btn("‹ player", "yt:back_player", style="primary"))
