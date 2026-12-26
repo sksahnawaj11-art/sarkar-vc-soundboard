@@ -482,38 +482,142 @@ async def _update_markup_keep_media(msg, markup, caption: str = None):
             pass
 
 
-async def _search_fresh_yt(uid: int, base_title: str = "", on_progress=None):
-    recent = set(_RECENT_YT.get(int(uid), []))
+_MOOD_KEYWORDS = {
+    "punjabi": ("punjabi", "sidhu", "moose wala", "karan aujla", "diljit", "ap dhillon", "jatt", "sohnea", "millind", "bhangra", "shubh", "ammy virk", "babbu maan", "parmish", "gippy"),
+    "sad": ("sad", "dard", "bewafa", "breakup", "alone", "cry", "tanhai", "judai", "alvida", "heartbreak", "dhoka", "aansu", "yaad", "channa mereya", "bekhayali", "agar tum saath"),
+    "lofi": ("lofi", "lo-fi", "slowed", "reverb", "chill", "night drive", "study beat", "acoustic"),
+    "romantic": ("romantic", "love", "ishq", "pyaar", "pyar", "mohabbat", "dil", "teri", "tum", "raabta", "kesariya", "tum hi ho", "sanam"),
+    "party": ("party", "dj", "remix", "dance", "club", "bass", "mashup", "yo yo", "honey singh", "badshah"),
+    "bhakti": ("bhajan", "aarti", "mantra", "shiv", "krishna", "hanuman", "mata", "bhakti", "chalisa", "mahadev"),
+    "bhojpuri": ("bhojpuri", "pawan singh", "khesari", "nirahua", "raja", "neelkamal", "shilpi raj"),
+    "haryanvi": ("haryanvi", "sapna", "khasa", "renuka", "masoom", "gulzaar"),
+    "rap": ("rap", "hip hop", "emiway", "raftaar", "krsna", "mc stan", "divine", "seedhe maut"),
+    "sufi": ("sufi", "qawwali", "nusrat", "rahat fateh", "kailash kher", "maula"),
+    "90s": ("90s", "old hindi", "kumar sanu", "udit narayan", "alka yagnik", "kishore", "rafi", "lata", "evergreen"),
+}
+
+_MOOD_QUERIES = {
+    "punjabi": ["latest punjabi hit song", "new punjabi romantic song", "punjabi viral song"],
+    "sad": ["hindi sad song", "arijit singh sad song", "heartbreak hindi song"],
+    "lofi": ["hindi lofi slowed reverb", "chill lofi hindi song", "late night lofi bollywood"],
+    "romantic": ["hindi romantic hit song", "latest bollywood love song", "arijit singh romantic song"],
+    "party": ["hindi party dj song", "bollywood dance remix", "latest club hindi song"],
+    "bhakti": ["hindi bhajan peaceful", "shiv bhajan", "krishna bhajan"],
+    "bhojpuri": ["latest bhojpuri hit song", "bhojpuri trending song"],
+    "haryanvi": ["latest haryanvi hit song", "haryanvi trending song"],
+    "rap": ["desi hip hop rap song", "indian rap hit song"],
+    "sufi": ["sufi hindi song", "rahat fateh ali khan hit song"],
+    "90s": ["90s bollywood hit songs", "evergreen hindi romantic song"],
+}
+
+_SKIP_TITLE_WORDS = ("jukebox", "non stop", "nonstop", "full album", "1 hour", "audio jukebox", "#shorts")
+
+
+def _bad_related_title(t: str) -> bool:
+    tl = str(t or "").lower()
+    return any(w in tl for w in _SKIP_TITLE_WORDS)
+
+
+def _detect_mood_queries(base_title: str):
+    low = str(base_title or "").lower()
+    clean = re.sub(r"[\(\)\[\]\|].*?$", "", str(base_title or "")).strip()
+    clean = re.sub(r"(official|video|audio|lyrical|lyrics|full|hd|4k|song|feat\.?|ft\.?)", " ", clean, flags=re.I)
+    clean = " ".join(clean.split()[:4]).strip()
+
     queries = []
-    bt = re.sub(r"[\(\)\[\]\|].*?$", "", str(base_title or "")).strip()
-    bt = " ".join(bt.split()[:4]).strip()
-    if len(bt) >= 4:
-        queries.append(f"{bt} song")
-    pool_q = list(FALLBACK_AUTOPLAY_QUERIES)
-    random.shuffle(pool_q)
-    queries.extend(pool_q[:3])
+    matched = [m for m, kws in _MOOD_KEYWORDS.items() if any(k in low for k in kws)]
+    for mood in matched:
+        pool = list(_MOOD_QUERIES.get(mood, []))
+        random.shuffle(pool)
+        queries.extend(pool[:2])
+
+    if len(clean) >= 3:
+        queries.append(f"{clean} mix")
+        queries.append(f"{clean} similar song")
+
+    if not queries:
+        pool = list(FALLBACK_AUTOPLAY_QUERIES)
+        random.shuffle(pool)
+        queries.extend(pool[:3])
+    return queries
+
+
+async def _search_fresh_yt(uid: int, base_title: str = "", base_vid: str = "", on_progress=None):
+    recent = set(_RECENT_YT.get(int(uid), []))
+    svid = str(base_vid or "").strip()
+    if not re.match(r"^[A-Za-z0-9_-]{11}$", svid):
+        svid = ""
+    if svid:
+        recent.add(svid)
 
     if on_progress:
-        await on_progress(15, "ꜱᴇᴀʀᴄʜɪɴɢ ɴᴇxᴛ ᴍᴜꜱɪᴄ...")
+        await on_progress(15, "ꜱᴇᴀʀᴄʜɪɴɢ ʀᴇʟᴀᴛᴇᴅ ᴍᴜꜱɪᴄ...")
 
-    for q in queries:
+    # 1) YouTube Radio Mix (exact mood, singer aur language match)
+    if svid:
         try:
-            from youtubesearchpython.__future__ import VideosSearch
-            res = await asyncio.wait_for(VideosSearch(q, limit=10).next(), timeout=10)
+            def _rd_mix(v_id):
+                import yt_dlp
+                opts = {
+                    "quiet": True,
+                    "no_warnings": True,
+                    "skip_download": True,
+                    "extract_flat": "in_playlist",
+                    "playlistend": 20,
+                    "socket_timeout": 8,
+                }
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    return ydl.extract_info(f"https://www.youtube.com/watch?v={v_id}&list=RD{v_id}", download=False)
+
+            info = await asyncio.wait_for(asyncio.to_thread(_rd_mix, svid), timeout=12)
             cands = []
-            for item in (res.get("result") or []):
-                vid = item.get("id")
-                ds = _dur_to_sec(item.get("duration"))
-                if not vid or vid in recent or (ds and (ds < 40 or ds > 600)):
+            for e in (info.get("entries") or []):
+                if not e:
+                    continue
+                vid = str(e.get("id") or "").strip()
+                title = str(e.get("title") or "").strip()
+                ds = float(e.get("duration") or 0)
+                if not re.match(r"^[A-Za-z0-9_-]{11}$", vid) or vid in recent:
+                    continue
+                if _bad_related_title(title):
+                    continue
+                if ds > 0 and (ds < 45 or ds > 600):
                     continue
                 cands.append({
                     "vid": vid,
-                    "title": (item.get("title") or q)[:80],
+                    "title": (title or "Related Song")[:80],
+                    "duration": kb.fmt_time(ds) if ds > 0 else "--:--",
+                    "url": f"https://www.youtube.com/watch?v={vid}",
+                })
+            if cands:
+                pick = random.choice(cands[:8])
+                if on_progress:
+                    await on_progress(38, "ᴀᴛᴛᴀᴄʜɪɴɢ...", pick["title"])
+                return pick, ""
+        except Exception:
+            pass
+
+    # 2) Fallback: detected mood / language queries
+    queries = _detect_mood_queries(base_title)
+    for q in queries:
+        try:
+            from youtubesearchpython.__future__ import VideosSearch
+            res = await asyncio.wait_for(VideosSearch(q, limit=12).next(), timeout=10)
+            cands = []
+            for item in (res.get("result") or []):
+                vid = str(item.get("id") or "").strip()
+                title = str(item.get("title") or q).strip()
+                ds = _dur_to_sec(item.get("duration"))
+                if not vid or vid in recent or _bad_related_title(title) or (ds > 0 and (ds < 45 or ds > 600)):
+                    continue
+                cands.append({
+                    "vid": vid,
+                    "title": title[:80],
                     "duration": item.get("duration") or "--:--",
                     "url": item.get("link") or f"https://www.youtube.com/watch?v={vid}",
                 })
             if cands:
-                pick = random.choice(cands[:5])
+                pick = random.choice(cands[:6])
                 if on_progress:
                     await on_progress(38, "ᴀᴛᴛᴀᴄʜɪɴɢ...", pick["title"])
                 return pick, ""
@@ -523,40 +627,41 @@ async def _search_fresh_yt(uid: int, base_title: str = "", on_progress=None):
         try:
             def _multi(qq):
                 import yt_dlp
-                opts = {"quiet": True, "no_warnings": True, "skip_download": True, "extract_flat": True}
+                opts = {"quiet": True, "no_warnings": True, "skip_download": True, "extract_flat": True, "socket_timeout": 8}
                 with yt_dlp.YoutubeDL(opts) as ydl:
-                    return ydl.extract_info(f"ytsearch8:{qq}", download=False)
-            info = await asyncio.to_thread(_multi, q)
+                    return ydl.extract_info(f"ytsearch10:{qq}", download=False)
+
+            info = await asyncio.wait_for(asyncio.to_thread(_multi, q), timeout=12)
             cands = []
             for e in (info.get("entries") or []):
                 if not e:
                     continue
-                vid = e.get("id")
+                vid = str(e.get("id") or "").strip()
+                title = str(e.get("title") or q).strip()
                 ds = float(e.get("duration") or 0)
-                if not vid or vid in recent or (ds and (ds < 40 or ds > 600)):
+                if not vid or vid in recent or _bad_related_title(title) or (ds > 0 and (ds < 45 or ds > 600)):
                     continue
                 cands.append({
                     "vid": vid,
-                    "title": (e.get("title") or q)[:80],
-                    "duration": kb.fmt_time(ds) if ds else "--:--",
-                    "url": e.get("url") or f"https://www.youtube.com/watch?v={vid}",
+                    "title": title[:80],
+                    "duration": kb.fmt_time(ds) if ds > 0 else "--:--",
+                    "url": f"https://www.youtube.com/watch?v={vid}",
                 })
             if cands:
-                pick = random.choice(cands[:5])
+                pick = random.choice(cands[:6])
                 if on_progress:
                     await on_progress(38, "ᴀᴛᴛᴀᴄʜɪɴɢ...", pick["title"])
                 return pick, ""
         except Exception:
             pass
 
-    res = await search_yt(random.choice(FALLBACK_AUTOPLAY_QUERIES))
+    res = await search_yt(queries[0] if queries else random.choice(FALLBACK_AUTOPLAY_QUERIES))
     track = res[0] if isinstance(res, tuple) else res
     if track:
         if on_progress:
             await on_progress(38, "ᴀᴛᴛᴀᴄʜɪɴɢ...", track["title"])
         return track, ""
-    return None, "Autoplay track nahi mila."
-
+    return None, "Related track nahi mila."
 
 async def _make_status_cb(wait, header: str):
     state = {"pct": 1, "ts": 0.0}
@@ -615,7 +720,10 @@ async def _play_yt_now_with_status(uid: int, aid: str, track: dict, chat_id: int
 async def _play_next_or_autoplay(uid: int, aid: str, prev_vid: str = "", chat_id: int = None, edit_msg=None, is_auto_event: bool = False):
     gen = _AUTO_GEN.get(uid, 0)
     target_chat = chat_id or uid
-    nxt_yt = yt_mgr.pop_next(uid)
+    was_yt = str(prev_vid or "").startswith("yt:")
+
+    # Explicit YouTube queue (sirf YT queue mein next song ho to chalega)
+    nxt_yt = yt_mgr.pop_next(uid) if was_yt else None
     if nxt_yt:
         _stop_live(uid)
         return await _play_yt_now_with_status(
@@ -625,47 +733,20 @@ async def _play_next_or_autoplay(uid: int, aid: str, prev_vid: str = "", chat_id
         )
 
     s = await db.get_settings(uid)
-    if s.get("autoplay", False):
+
+    # Saved voice / random clip par autoplay bilkul band — seedha stop
+    if was_yt and s.get("autoplay", False):
         _stop_live(uid)
-        voices = await db.list_voices(uid)
-        was_yt = str(prev_vid or "").startswith("yt:")
-        pick_voice = False
-        if voices:
-            if was_yt:
-                pick_voice = random.random() < 0.30
-            else:
-                pick_voice = len(voices) > 1 or random.random() < 0.50
-
-        if pick_voice and voices:
-            recent_v = set(_RECENT_VOICES.get(int(uid), []))
-            pool = [v for v in voices if v["_id"] not in recent_v and v["_id"] != prev_vid] or [v for v in voices if v["_id"] != prev_vid] or voices
-            pick_v = random.choice(pool)
-            wait = await bot.send_message(
-                target_chat,
-                f"✨ <b>ᴀᴜᴛᴏᴘʟᴀʏ</b>\n✦ <b>ᴀᴛᴛᴀᴄʜɪɴɢ ᴠᴏɪᴄᴇ...</b>\n<code>{_bar_txt(45)} 45%</code>",
-                parse_mode=ParseMode.HTML,
-            )
-            await asyncio.sleep(0.35)
-            if _AUTO_GEN.get(uid, 0) != gen:
-                await _safe_del(wait)
-                return False, "Cancelled"
-            yt_mgr.current.pop(int(uid), None)
-            ok, m = await engine.play_voice(uid, pick_v, aid=aid, start_sec=0.0)
-            if ok:
-                _push_recent(_RECENT_VOICES, uid, pick_v["_id"], limit=max(1, min(10, len(voices) - 1)))
-                await _present_voice_card(uid, pick_v, chat_id=target_chat, edit_msg=wait, by_name="AUTOPLAY")
-                return True, f"Autoplay Voice: {pick_v['name']}"
-            await _safe_del(wait)
-
-        cur_t = yt_mgr.get_current(uid)
-        base_title = (cur_t or {}).get("title", "")
+        seed_t = yt_mgr.get_current(uid) or engine.current_yt_track.get(aid) or {}
+        base_title = str(seed_t.get("title") or "")
+        base_vid = str(seed_t.get("vid") or str(prev_vid).split(":")[-1] or "").strip()
         wait = await bot.send_message(
             target_chat,
-            f"✨ <b>ᴀᴜᴛᴏᴘʟᴀʏ</b>\n✦ <b>ꜱᴇᴀʀᴄʜɪɴɢ ɴᴇxᴛ ᴍᴜꜱɪᴄ...</b>\n<code>{_bar_txt(10)} 10%</code>",
+            f"✨ <b>ᴀᴜᴛᴏᴘʟᴀʏ</b>\n✦ <b>ꜱᴇᴀʀᴄʜɪɴɢ ʀᴇʟᴀᴛᴇᴅ ᴍᴜꜱɪᴄ...</b>\n<code>{_bar_txt(10)} 10%</code>",
             parse_mode=ParseMode.HTML,
         )
         _prog = await _make_status_cb(wait, "ᴀᴜᴛᴏᴘʟᴀʏ")
-        track, s_err = await _search_fresh_yt(uid, base_title=base_title, on_progress=_prog)
+        track, s_err = await _search_fresh_yt(uid, base_title=base_title, base_vid=base_vid, on_progress=_prog)
         if _AUTO_GEN.get(uid, 0) != gen:
             await _safe_del(wait)
             return False, "Cancelled"
@@ -681,7 +762,7 @@ async def _play_next_or_autoplay(uid: int, aid: str, prev_vid: str = "", chat_id
                 await _safe_del(wait)
                 return False, "Cancelled"
             if ok:
-                _push_recent(_RECENT_YT, uid, track.get("vid", ""))
+                _push_recent(_RECENT_YT, uid, track.get("vid", ""), limit=30)
                 yt_mgr.current[int(uid)] = track
                 await _present_yt_card(uid, track, chat_id=target_chat, edit_msg=wait, by_name="AUTOPLAY")
                 return True, f"Autoplay: {track['title']}"
@@ -698,11 +779,10 @@ async def _play_next_or_autoplay(uid: int, aid: str, prev_vid: str = "", chat_id
     yt_mgr.current.pop(int(uid), None)
     await engine.stop_audio(uid, aid)
     _stop_live(uid)
-    if edit_msg is not None and not is_auto_event:
+    if edit_msg is not None and not is_auto_event and was_yt:
         cap, mk, _ = await _build_yt_view(uid, None)
         await _edit_existing_msg(edit_msg, cap, mk, photo_path=None)
-    return False, "Queue khali — stopped."
-
+    return False, "Stopped."
 
 async def _handle_track_end(uid: int, aid: str, prev_vid: str):
     if not db.is_allowed_cached(uid):
@@ -1261,6 +1341,8 @@ async def on_cb(_, cb):
     elif data.startswith("p:replay:"):
         v = await db.get_voice(uid, data.split(":")[2])
         if v:
+            _AUTO_GEN[uid] = _AUTO_GEN.get(uid, 0) + 1
+            yt_mgr.current.pop(int(uid), None)
             ok, m = await engine.play_voice(uid, v, start_sec=0.0)
             await _toast(cb, "Replaying..." if ok else m.splitlines()[0])
             await _present_voice_card(uid, v, chat_id=cb.message.chat.id, edit_msg=cb.message, force_thumb=False)
@@ -1285,17 +1367,7 @@ async def on_cb(_, cb):
                 LIVE_MSG[uid]["cap_sig"] = cap
                 LIVE_MSG[uid]["bar_sig"] = None
     elif data.startswith("p:autoplay:"):
-        v = await db.get_voice(uid, data.split(":")[2])
-        s = await db.get_settings(uid)
-        nxt = not s.get("autoplay", False)
-        await db.update_settings(uid, autoplay=nxt)
-        await _toast(cb, f"Autoplay: {'ON' if nxt else 'OFF'}")
-        if v:
-            cap, mk, _ = await _build_voice_view(uid, v)
-            await _update_markup_keep_media(cb.message, mk, caption=cap)
-            if uid in LIVE_MSG and LIVE_MSG[uid]["msg_id"] == cb.message.id:
-                LIVE_MSG[uid]["cap_sig"] = cap
-                LIVE_MSG[uid]["bar_sig"] = None
+        await _toast(cb, "Saved voice par autoplay band hai.")
     elif data.startswith("p:stop:"):
         _AUTO_GEN[uid] = _AUTO_GEN.get(uid, 0) + 1
         v = await db.get_voice(uid, data.split(":")[2])

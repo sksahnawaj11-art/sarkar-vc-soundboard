@@ -96,18 +96,15 @@ def player_kb(vid, pos=0, dur=0, loop_on=False, autoplay_on=False):
     return InlineKeyboardMarkup([
         [btn(bar, f"p:bar:{vid}", style="danger")],
         [
-            btn("🔄", f"p:replay:{vid}", style="success"),
-            btn("⏸️", f"p:pause:{vid}"),
-            btn("▶️", f"p:play:{vid}", style="primary"),
-            btn("⏭️", f"p:skip:{vid}"),
+            btn("⇄", f"p:replay:{vid}", style="success"),
+            btn("⏸", f"p:pause:{vid}"),
+            btn("▶", f"p:play:{vid}", style="primary"),
         ],
         [
-            btn("⛔ ×", f"p:stop:{vid}"),
-            btn(f"🔁 ({'On' if loop_on else 'Off'})", f"p:loop:{vid}", style="primary"),
-            btn(f"✨ AUTO ({'On' if autoplay_on else 'Off'})", f"p:autoplay:{vid}", style="success" if autoplay_on else None),
+            btn("■ stop", f"p:stop:{vid}", style="danger"),
+            btn(f"↻ ({'on' if loop_on else 'off'})", f"p:loop:{vid}", style="primary"),
         ],
     ])
-
 
 def voice_saved_kb(vid):
     return player_kb(vid, 0, 0, False, False)
