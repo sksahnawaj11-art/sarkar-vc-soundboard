@@ -1,3 +1,4 @@
+import vc_guard as _vcg
 import asyncio
 import os
 import re
@@ -629,53 +630,54 @@ class VCEngine:
         return None, None
 
     async def auto_follow_loop(self):
-        while True:
-            try:
-                active_uids = sorted({
-                    owner for aid, owner in list(self.acc_owner.items())
-                    if aid in self.calls and db.is_allowed_cached(owner)
-                })
-                now = time.time()
-                for uid in active_uids:
-                    try:
-                        s = await db.get_settings(uid)
-                        if not s.get("auto_follow", True):
-                            continue
-                        pdoc = await db.get_default_player(uid)
-                        if not pdoc or pdoc["_id"] not in self.calls:
-                            continue
-                        aid = pdoc["_id"]
-
-                        if self.in_vc.get(aid) and self.current_chat.get(aid):
-                            if self.client_user_id.get(aid) == uid:
+        with _vcg.auto_follow_ctx():
+            while True:
+                try:
+                    active_uids = sorted({
+                        owner for aid, owner in list(self.acc_owner.items())
+                        if aid in self.calls and db.is_allowed_cached(owner)
+                    })
+                    now = time.time()
+                    for uid in active_uids:
+                        try:
+                            s = await db.get_settings(uid)
+                            if not s.get("auto_follow", True):
                                 continue
-                            cid = self.current_chat[aid]
-                            scanner, scanner_aid, _ = await self._get_scanner(uid)
-                            if scanner:
-                                present = await self._is_user_in_vc(scanner, cid, uid, scanner_aid)
-                                if present is False:
-                                    await asyncio.sleep(0.4)
-                                    confirm = await self._is_user_in_vc(scanner, cid, uid, scanner_aid)
-                                    if confirm is False:
-                                        await self.handle_user_left_vc(uid, cid, instant=True)
-                            continue
+                            pdoc = await db.get_default_player(uid)
+                            if not pdoc or pdoc["_id"] not in self.calls:
+                                continue
+                            aid = pdoc["_id"]
 
-                        if now - self._last_group_scan.get(uid, 0) < 6:
-                            continue
-                        self._last_group_scan[uid] = now
-                        scan_dialogs = (now - self._last_dialog_scan.get(uid, 0)) >= 25
-                        if scan_dialogs:
-                            self._last_dialog_scan[uid] = now
-                        cid, title = await self.find_user_vc(uid, force_dialogs=scan_dialogs)
-                        if cid and (now - self.manual_leave_ts.get((uid, cid), 0)) >= 25:
-                            await self.handle_user_joined_vc(uid, cid, title)
-                    except Exception:
-                        pass
-                await asyncio.sleep(1.5)
-            except asyncio.CancelledError:
-                break
-            except Exception:
-                await asyncio.sleep(3)
+                            if self.in_vc.get(aid) and self.current_chat.get(aid):
+                                if self.client_user_id.get(aid) == uid:
+                                    continue
+                                cid = self.current_chat[aid]
+                                scanner, scanner_aid, _ = await self._get_scanner(uid)
+                                if scanner:
+                                    present = await self._is_user_in_vc(scanner, cid, uid, scanner_aid)
+                                    if present is False:
+                                        await asyncio.sleep(0.4)
+                                        confirm = await self._is_user_in_vc(scanner, cid, uid, scanner_aid)
+                                        if confirm is False:
+                                            await self.handle_user_left_vc(uid, cid, instant=True)
+                                continue
+
+                            if now - self._last_group_scan.get(uid, 0) < 6:
+                                continue
+                            self._last_group_scan[uid] = now
+                            scan_dialogs = (now - self._last_dialog_scan.get(uid, 0)) >= 25
+                            if scan_dialogs:
+                                self._last_dialog_scan[uid] = now
+                            cid, title = await self.find_user_vc(uid, force_dialogs=scan_dialogs)
+                            if cid and (now - self.manual_leave_ts.get((uid, cid), 0)) >= 25:
+                                await self.handle_user_joined_vc(uid, cid, title)
+                        except Exception:
+                            pass
+                    await asyncio.sleep(1.5)
+                except asyncio.CancelledError:
+                    break
+                except Exception:
+                    await asyncio.sleep(3)
 
     async def handle_user_joined_vc(self, uid: int, chat_id: int, title=None):
         s = await db.get_settings(uid)
