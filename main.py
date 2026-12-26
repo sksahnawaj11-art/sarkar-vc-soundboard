@@ -2062,6 +2062,7 @@ async def on_cb(_, cb):
     elif data == "yt:stay":
         nxt = not (await _is_stay_vc(uid))
         await _set_stay_vc(uid, nxt)
+        print(f"[STAY_VC] button tap uid={uid} -> {nxt}")
         await _toast(cb, "Stay VC: ON — VC leave par bhi play rahega" if nxt else "Stay VC: OFF — VC leave par band hoga")
         cur = yt_mgr.get_current(uid)
         q = yt_mgr.get_queue(uid)
@@ -2538,6 +2539,353 @@ async def _setup_bot_menu():
         print(f"[set_bot_commands warn] {e}")
 
 
+# === SARKAR STAY_VC V2 GUARD START ===
+import contextvars
+import functools
+import inspect
+import sys
+from types import SimpleNamespace
+
+_IN_AUTO_FOLLOW = contextvars.ContextVar("_IN_AUTO_FOLLOW", default=False)
+_LAST_GS_LOG = {}
+
+if "_STAY_VC_PREF" not in globals():
+    _STAY_VC_PREF = {}
+if "_YT_AUTO_PREF" not in globals():
+    _YT_AUTO_PREF = {}
+
+
+def _is_stay_vc_sync(uid: int) -> bool:
+    return bool(_STAY_VC_PREF.get(int(uid), False))
+
+
+def _is_yt_autoplay_sync(uid: int) -> bool:
+    return bool(_YT_AUTO_PREF.get(int(uid), True))
+
+
+def _is_yt_active_for_uid(uid: int, aid=None) -> bool:
+    uid = int(uid)
+    active = globals().get("_ACTIVE_YT_TRACK", {})
+    if aid and aid in active:
+        return True
+    for rec in list(active.values()):
+        if int(rec.get("uid", -1)) == uid:
+            return True
+    playing = getattr(engine, "playing", {})
+    aid_yt = globals().get("_is_aid_yt")
+    if callable(aid_yt):
+        if aid and playing.get(aid) and aid_yt(uid, aid):
+            return True
+        for a, ow in list(getattr(engine, "acc_owner", {}).items()):
+            if int(ow) == uid and playing.get(a) and aid_yt(uid, a):
+                return True
+    return False
+
+
+def _should_keep_vc_for_uid(uid: int, aid=None) -> bool:
+    if _is_stay_vc_sync(uid):
+        return True
+    if _is_yt_autoplay_sync(uid) and _is_yt_active_for_uid(uid, aid):
+        return True
+    return False
+
+
+def _clear_yt_state_sync(uid: int, aid=None):
+    uid = int(uid)
+    ag = globals().get("_AUTO_GEN")
+    if isinstance(ag, dict):
+        ag[uid] = ag.get(uid, 0) + 1
+    active = globals().get("_ACTIVE_YT_TRACK")
+    if isinstance(active, dict):
+        if aid:
+            active.pop(aid, None)
+        for a, rec in list(active.items()):
+            if int(rec.get("uid", -1)) == uid:
+                active.pop(a, None)
+    try:
+        yt_mgr.current.pop(uid, None)
+    except Exception:
+        pass
+    ls = globals().get("_LAST_ENDED_SIG")
+    if isinstance(ls, dict):
+        ls.pop(uid, None)
+
+
+def _caller_is_autofollow() -> bool:
+    if _IN_AUTO_FOLLOW.get():
+        return True
+    try:
+        f = sys._getframe(1)
+        for _ in range(30):
+            if f is None:
+                break
+            nm = str(f.f_code.co_name or "").lower()
+            if any(k in nm for k in ("auto_follow", "autofollow", "follow_loop", "follow_tick", "check_follow")):
+                return True
+            f = f.f_back
+    except Exception:
+        pass
+    return False
+
+
+async def _set_stay_vc(uid: int, val: bool):
+    uid = int(uid)
+    b = bool(val)
+    _STAY_VC_PREF[uid] = b
+    try:
+        await db.update_settings(uid, stay_vc=b)
+        print(f"[STAY_VC] saved uid={uid} stay_vc={b}")
+    except Exception as e:
+        print(f"[STAY_VC] db save err uid={uid}: {e}")
+
+
+def _find_uid_from_args_or_chat(args, kwargs, bound_aid=None):
+    acc_owner = getattr(engine, "acc_owner", {})
+    if bound_aid and bound_aid in acc_owner:
+        return int(acc_owner[bound_aid]), bound_aid
+    for k in ("uid", "owner_id", "user_id"):
+        v = kwargs.get(k)
+        if v is not None and not isinstance(v, bool):
+            try:
+                return int(v), bound_aid or kwargs.get("aid")
+            except Exception:
+                pass
+    aid = kwargs.get("aid")
+    if aid and aid in acc_owner:
+        return int(acc_owner[aid]), aid
+    for a in args:
+        if isinstance(a, str) and a in acc_owner:
+            return int(acc_owner[a]), a
+        if isinstance(a, int) and not isinstance(a, bool) and a > 10000:
+            return a, aid or bound_aid
+
+    # Negative group chat_id se owner dhoondo
+    chat_ids = []
+    cid_kw = kwargs.get("chat_id")
+    if isinstance(cid_kw, int) and not isinstance(cid_kw, bool) and cid_kw < 0:
+        chat_ids.append(cid_kw)
+    for a in args:
+        if isinstance(a, int) and not isinstance(a, bool) and a < 0:
+            chat_ids.append(a)
+
+    for cid in chat_ids:
+        for a, rec in list(globals().get("_ACTIVE_YT_TRACK", {}).items()):
+            if int(rec.get("chat_id", 0) or 0) == cid:
+                return int(rec["uid"]), a
+        for attr_nm, val in list(getattr(engine, "__dict__", {}).items()):
+            if isinstance(val, dict) and any(t in attr_nm.lower() for t in ("chat", "vc", "group")):
+                for k, v in list(val.items()):
+                    if k in acc_owner and v == cid:
+                        return int(acc_owner[k]), k
+
+    owners = {int(u) for u in acc_owner.values()}
+    if len(owners) == 1:
+        return next(iter(owners)), aid or bound_aid
+    return None, aid or bound_aid
+
+
+def _wrap_get_settings_obj(db_obj, label: str):
+    if db_obj is None or not hasattr(db_obj, "get_settings"):
+        return
+    if getattr(db_obj, "_sarkar_gs_v2", False):
+        return
+    orig_gs = db_obj.get_settings
+    if not inspect.iscoroutinefunction(orig_gs):
+        return
+
+    @functools.wraps(orig_gs)
+    async def _gs_v2(uid, *args, **kwargs):
+        res = await orig_gs(uid, *args, **kwargs)
+        if isinstance(res, dict):
+            try:
+                u_int = int(uid)
+                if "stay_vc" in res and u_int not in _STAY_VC_PREF:
+                    _STAY_VC_PREF[u_int] = bool(res["stay_vc"])
+                if _caller_is_autofollow() and _should_keep_vc_for_uid(u_int):
+                    out = dict(res)
+                    out["auto_follow"] = False
+                    cnt = _LAST_GS_LOG.get(u_int, 0)
+                    if cnt % 20 == 0:
+                        print(f"[STAY_VC] {label}.get_settings -> auto_follow=False (uid={u_int})")
+                    _LAST_GS_LOG[u_int] = cnt + 1
+                    return out
+            except Exception:
+                pass
+        return res
+
+    db_obj.get_settings = _gs_v2
+    db_obj._sarkar_gs_v2 = True
+    print(f"[STAY_VC] {label}.get_settings guarded")
+
+
+def _wrap_client_leaves(obj, bound_aid, wrapped_clients: list):
+    acc_owner = getattr(engine, "acc_owner", {})
+    for mname in ("leave_call", "leave_group_call"):
+        flag = f"_sarkar_v2_{mname}"
+        if getattr(obj, flag, False):
+            continue
+        orig = getattr(obj, mname, None)
+        if not callable(orig) or not inspect.iscoroutinefunction(orig):
+            continue
+        while hasattr(orig, "__wrapped__"):
+            orig = orig.__wrapped__
+
+        def _mk(fn, b_aid, mn):
+            @functools.wraps(fn)
+            async def _c_v2(*args, **kwargs):
+                if _caller_is_autofollow():
+                    uid, eff_aid = _find_uid_from_args_or_chat(args, kwargs, b_aid)
+                    if uid is not None:
+                        if _should_keep_vc_for_uid(uid, eff_aid):
+                            print(f"[STAY_VC] blocked client.{mn}(uid={uid}, aid={eff_aid})")
+                            return None
+                        _clear_yt_state_sync(uid, eff_aid)
+                return await fn(*args, **kwargs)
+            return _c_v2
+
+        try:
+            setattr(obj, mname, _mk(orig, bound_aid, mname))
+            setattr(obj, flag, True)
+            wrapped_clients.append(f"{type(obj).__name__}.{mname}({bound_aid})")
+        except Exception:
+            pass
+
+
+def _walk_guard(obj, seen: set, depth: int, bound_aid, wrapped_clients: list):
+    if obj is None or depth > 4 or id(obj) in seen:
+        return
+    if isinstance(obj, (int, float, str, bytes, bool, range, type)):
+        return
+    if inspect.ismodule(obj) or inspect.isfunction(obj) or inspect.ismethod(obj):
+        return
+    if obj is bot or obj is db or obj is yt_mgr:
+        return
+    seen.add(id(obj))
+    acc_owner = getattr(engine, "acc_owner", {})
+
+    if isinstance(obj, dict):
+        for k, v in list(obj.items()):
+            nxt_aid = k if (isinstance(k, str) and k in acc_owner) else bound_aid
+            _walk_guard(v, seen, depth + 1, nxt_aid, wrapped_clients)
+        return
+    if isinstance(obj, (list, tuple, set)):
+        for v in list(obj):
+            _walk_guard(v, seen, depth + 1, bound_aid, wrapped_clients)
+        return
+
+    cls_mod = str(getattr(type(obj), "__module__", "") or "")
+    if cls_mod.startswith(("pyrogram", "pymongo", "motor", "PIL", "urllib", "aiohttp", "asyncio", "json", "re")):
+        return
+    if hasattr(obj, "leave_call") or hasattr(obj, "leave_group_call"):
+        _wrap_client_leaves(obj, bound_aid, wrapped_clients)
+    if cls_mod.startswith("pytgcalls"):
+        return
+    d = getattr(obj, "__dict__", None)
+    if isinstance(d, dict):
+        for k, v in list(d.items()):
+            if k.startswith("__"):
+                continue
+            _walk_guard(v, seen, depth + 1, bound_aid, wrapped_clients)
+
+
+def _install_stay_vc_guard():
+    # 1) auto_follow_loop ko ContextVar se wrap karo
+    if hasattr(engine, "auto_follow_loop") and not getattr(engine, "_sarkar_loop_v2", False):
+        orig_loop = engine.auto_follow_loop
+        if inspect.iscoroutinefunction(orig_loop):
+            @functools.wraps(orig_loop)
+            async def _loop_v2(*args, **kwargs):
+                tok = _IN_AUTO_FOLLOW.set(True)
+                try:
+                    return await orig_loop(*args, **kwargs)
+                finally:
+                    _IN_AUTO_FOLLOW.reset(tok)
+            engine.auto_follow_loop = _loop_v2
+            engine._sarkar_loop_v2 = True
+            print("[STAY_VC] auto_follow_loop ContextVar guarded")
+
+    # 2) db.get_settings mask (auto-follow ko auto_follow=False dikhao jab Stay VC ON ho)
+    _wrap_get_settings_obj(db, "db")
+    eng_db = getattr(engine, "db", None)
+    if eng_db is not None and eng_db is not db:
+        _wrap_get_settings_obj(eng_db, "engine.db")
+
+    # 3) engine methods guard
+    if not getattr(engine, "_sarkar_eng_v2", False):
+        wrapped = []
+        skip = {"auto_follow_loop", "play_yt_track", "play_voice", "toggle_loop", "get_position", "start", "stop", "close", "shutdown"}
+        for name in dir(engine):
+            if name.startswith("__") or name in skip:
+                continue
+            low = name.lower()
+            is_stop_leave = (name in ("stop_audio", "_stop_audio")) or ("leave" in low) or ("disconnect" in low) or ("stop" in low and "loop" not in low)
+            is_switch = ("join" in low) or ("follow" in low) or ("switch" in low) or ("move" in low)
+            if not (is_stop_leave or is_switch):
+                continue
+            attr = getattr(engine, name, None)
+            if not callable(attr) or not inspect.iscoroutinefunction(attr):
+                continue
+            while hasattr(attr, "__wrapped__"):
+                attr = attr.__wrapped__
+
+            def _mk_eng(fn, fn_name, stop_leave_flag):
+                @functools.wraps(fn)
+                async def _e_v2(*args, **kwargs):
+                    if _caller_is_autofollow():
+                        uid, aid = _find_uid_from_args_or_chat(args, kwargs, None)
+                        if uid is not None:
+                            if _should_keep_vc_for_uid(uid, aid):
+                                if stop_leave_flag or _is_player_active_for_uid(uid, aid):
+                                    print(f"[STAY_VC] blocked engine.{fn_name}(uid={uid}, aid={aid})")
+                                    return None if (fn_name == "stop_audio" or "leave_call" in fn_name) else (False, "stay_vc_on")
+                            elif stop_leave_flag:
+                                _clear_yt_state_sync(uid, aid)
+                    return await fn(*args, **kwargs)
+                _e_v2._sarkar_v2_wrapped = True
+                return _e_v2
+
+            setattr(engine, name, _mk_eng(attr, name, is_stop_leave))
+            wrapped.append(name)
+        engine._sarkar_eng_v2 = True
+        print(f"[STAY_VC] engine V2 guard: {wrapped}")
+
+    # 4) Recursive PyTgCalls client leave_call guard
+    wc = []
+    _walk_guard(engine, set(), 0, None, wc)
+    if wc:
+        print(f"[STAY_VC] client V2 guard: {wc}")
+
+    # 5) auto_follow leave notification spam rokna jab Stay VC ON ho
+    if hasattr(bot, "send_message") and not getattr(bot, "_sarkar_send_v2", False):
+        orig_send = bot.send_message
+        if inspect.iscoroutinefunction(orig_send):
+            @functools.wraps(orig_send)
+            async def _send_v2(*args, **kwargs):
+                if _caller_is_autofollow():
+                    txt = str(kwargs.get("text", args[1] if len(args) > 1 else "") or "").lower()
+                    cid = kwargs.get("chat_id", args[0] if len(args) > 0 else None)
+                    has_af = any(k in txt for k in ("auto-follow", "auto follow", "ᴀᴜᴛᴏ-ꜰᴏʟʟᴏᴡ", "ᴀᴜᴛᴏ ꜰᴏʟʟᴏᴡ"))
+                    has_lv = any(k in txt for k in ("leave", "left", "nikal", "chhod", "disconnect", "ʟᴇᴀᴠᴇ", "ʟᴇꜰᴛ"))
+                    if has_af and has_lv:
+                        t_uid = None
+                        try:
+                            c_int = int(cid)
+                            t_uid = c_int if c_int > 0 else None
+                        except Exception:
+                            t_uid = None
+                        if t_uid is None:
+                            owners = [int(u) for u in set(getattr(engine, "acc_owner", {}).values()) if _should_keep_vc_for_uid(u)]
+                            t_uid = owners[0] if len(owners) == 1 else None
+                        if t_uid is not None and _should_keep_vc_for_uid(t_uid):
+                            print(f"[STAY_VC] suppressed auto_follow msg uid={t_uid}: {txt[:70]!r}")
+                            return SimpleNamespace(id=0, message_id=0, chat=SimpleNamespace(id=cid))
+                return await orig_send(*args, **kwargs)
+            bot.send_message = _send_v2
+            bot._sarkar_send_v2 = True
+            print("[STAY_VC] auto_follow notify guard active")
+# === SARKAR STAY_VC V2 GUARD END ===
+
+
 async def main():
     validate_config()
     ensure_silence_file()
@@ -2551,6 +2899,7 @@ async def main():
     engine.on_track_change = lambda u: asyncio.create_task(_refresh_live_once(u))
     engine.on_track_end = _handle_track_end
     await engine.load_all_accounts()
+    _install_stay_vc_guard()
     watcher = asyncio.create_task(engine.auto_follow_loop())
     end_watcher = asyncio.create_task(_track_end_watcher())
 
