@@ -307,7 +307,7 @@ async def _build_voice_view(uid: int, vdoc: dict, status_tag: str = "", by_name:
     st_lbl = status_tag or snap["status"].upper()
     cap = _streaming_caption(vdoc["name"], dur_str, by_lbl, yt_url="", header="VOICE STREAM", status_tag=st_lbl)
     mk = kb.player_kb(vdoc["_id"], snap["pos"], snap["dur"], snap["loop"], ap_on)
-    return cap, mk, {"pos": snap["pos"], "dur": snap["dur"], "paused": snap["paused"], "loop": snap["loop"], "ap": ap_on, "running": snap["playing"], "vid": vdoc["_id"]}
+    return kb.small_caps_html(kb.clean_no_autoplay_text(cap)), mk, {"pos": snap["pos"], "dur": snap["dur"], "paused": snap["paused"], "loop": snap["loop"], "ap": ap_on, "running": snap["playing"], "vid": vdoc["_id"]}
 
 
 async def _refresh_live_once(uid: int):
@@ -917,7 +917,7 @@ async def _start_yt_track(uid: int, query: str, mode: str = "audio", chat_id: in
             f"▸ <i>ᴘᴇʜʟᴀ ᴛʀᴀᴄᴋ ᴋʜᴀᴛᴀᴍ ʜᴏɴᴇ ᴘᴀʀ ᴀᴜᴛᴏ-ᴘʟᴀʏ ʜᴏɢᴀ.</i></blockquote>"
         )
         await wait.edit_text(
-            cap,
+            kb.small_caps_html(cap),
             reply_markup=kb.yt_queue_kb(True, bool(q), queue=q, autoplay_on=(await _is_yt_autoplay(uid))),
             parse_mode=ParseMode.HTML,
             disable_web_page_preview=True,
@@ -1400,6 +1400,17 @@ async def on_cb(_, cb):
                 LIVE_MSG[uid]["cap_sig"] = cap
                 LIVE_MSG[uid]["bar_sig"] = None
     elif data.startswith("p:autoplay:"):
+        parts = data.split(":")
+        v = await db.get_voice(uid, parts[2]) if len(parts) > 2 else None
+        if v:
+            cap, mk, _ = await _build_voice_view(uid, v)
+            if "_update_markup_keep_media" in globals():
+                await _update_markup_keep_media(cb.message, mk, caption=cap)
+            else:
+                try:
+                    await bot.edit_message_reply_markup(cb.message.chat.id, cb.message.id, reply_markup=mk)
+                except Exception:
+                    pass
         await _toast(cb, "Saved voice par autoplay band hai.")
     elif data.startswith("p:stop:"):
         _AUTO_GEN[uid] = _AUTO_GEN.get(uid, 0) + 1
@@ -1542,7 +1553,7 @@ async def on_cb(_, cb):
         await _toast(cb, "Queue cleared!")
         cur = yt_mgr.get_current(uid)
         now_txt = f"Now: {_esc(cur['title'])}" if cur else "Now: None"
-        await _edit_card_cb(cb, f"📋 <b>ǫᴜᴇᴜᴇ</b>\n<blockquote>{now_txt}\nQueue khali hai.</blockquote>", kb.yt_queue_kb(bool(cur), False))
+        await _edit_card_cb(cb, f"📋 <b>ǫᴜᴇᴜᴇ</b>\n<blockquote>{now_txt}\nQueue khali hai.</blockquote>", kb.yt_queue_kb(bool(cur), False, autoplay_on=(await _is_yt_autoplay(uid))))
     elif data == "yt:back_player":
         cur = yt_mgr.get_current(uid)
         if cur:
@@ -2191,7 +2202,7 @@ async def on_cb(_, cb):
         await _toast(cb, "Queue cleared!")
         cur = yt_mgr.get_current(uid)
         now_txt = f"Now: {_esc(cur['title'])}" if cur else "Now: None"
-        await _edit_card_cb(cb, f"📋 <b>ǫᴜᴇᴜᴇ</b>\n<blockquote>{now_txt}\nQueue khali hai.</blockquote>", kb.yt_queue_kb(bool(cur), False))
+        await _edit_card_cb(cb, f"📋 <b>ǫᴜᴇᴜᴇ</b>\n<blockquote>{now_txt}\nQueue khali hai.</blockquote>", kb.yt_queue_kb(bool(cur), False, autoplay_on=(await _is_yt_autoplay(uid))))
     elif data == "yt:back_player":
         cur = yt_mgr.get_current(uid)
         if cur:
