@@ -387,6 +387,7 @@ def _start_live(uid: int, msg, kind: str, vid: str, cap_sig: str = "", bar_sig=N
 
 
 async def _present_yt_card(uid: int, track: dict, chat_id: int = None, edit_msg=None, status_tag: str = "", by_name: str = "", force_thumb: bool = True, start_ticker: bool = True):
+    await _mark_yt_active(uid, track, chat_id)
     cap, mk, snap = await _build_yt_view(uid, track, status_tag=status_tag, by_name=by_name)
     th = None
     if force_thumb and track:
@@ -410,6 +411,7 @@ async def _present_yt_card(uid: int, track: dict, chat_id: int = None, edit_msg=
 
 
 async def _present_voice_card(uid: int, vdoc: dict, chat_id: int = None, edit_msg=None, status_tag: str = "", by_name: str = "", force_thumb: bool = True, start_ticker: bool = True):
+    await _clear_yt_active(uid)
     cap, mk, snap = await _build_voice_view(uid, vdoc, status_tag=status_tag, by_name=by_name)
     th = None
     if force_thumb:
@@ -748,14 +750,114 @@ async def _play_yt_now_with_status(uid: int, aid: str, track: dict, chat_id: int
     return True, f"Playing: {track['title']}"
 
 
-async def _play_next_or_autoplay(uid: int, aid: str, prev_vid: str = "", chat_id: int = None, edit_msg=None, is_auto_event: bool = False):
-    gen = _AUTO_GEN.get(uid, 0)
-    target_chat = chat_id or uid
-    was_yt = str(prev_vid or "").startswith("yt:")
 
-    # Explicit YouTube queue (sirf YT queue mein next song ho to chalega)
+# === ROBUST YT AUTOPLAY TRACKER ===
+_ACTIVE_YT_TRACK = {}
+_LAST_YT_CHAT = {}
+
+
+def _is_end_ignored(aid: str) -> bool:
+    try:
+        ig = float(getattr(engine, "ignore_end_until", {}).get(aid, 0.0) or 0.0)
+    except Exception:
+        return False
+    if ig <= 0:
+        return False
+    now_cmp = time.time() if ig > 1_000_000_000 else time.monotonic()
+    return now_cmp < ig
+
+
+def _is_aid_yt(uid: int, aid: str) -> bool:
+    try:
+        cv = str(getattr(engine, "current_vid", {}).get(aid, "") or "")
+    except Exception:
+        cv = ""
+    if cv.startswith("yt:"):
+        return True
+    if cv.startswith(("v_", "voice:")):
+        return False
+    if getattr(engine, "current_vdoc", {}).get(aid):
+        return False
+    if getattr(engine, "current_yt_track", {}).get(aid):
+        return True
+    if yt_mgr.get_current(uid):
+        return True
+    return aid in _ACTIVE_YT_TRACK
+
+
+async def _mark_yt_active(uid: int, track: dict, chat_id=None):
+    uid = int(uid)
+    if chat_id is not None:
+        _LAST_YT_CHAT[uid] = int(chat_id)
+    _LAST_ENDED_SIG.pop(uid, None)
+    try:
+        pdoc = await db.get_default_player(uid)
+        aid = pdoc["_id"] if pdoc else None
+    except Exception:
+        aid = None
+    if not aid:
+        return
+    t = dict(track or {})
+    vid = str(t.get("vid") or "")
+    title = str(t.get("title") or "")
+    if vid or title:
+        _LAST_YT_SEED[uid] = {"vid": vid, "title": title}
+    dur = _dur_to_sec(t.get("duration"))
+    if dur <= 0:
+        try:
+            dur = float(getattr(engine, "duration", {}).get(aid) or 0.0)
+        except Exception:
+            dur = 0.0
+    now_m = time.monotonic()
+    _ACTIVE_YT_TRACK[aid] = {
+        "uid": uid,
+        "vid": vid,
+        "title": title,
+        "dur": dur,
+        "chat_id": int(chat_id or _LAST_YT_CHAT.get(uid) or uid),
+        "gen": _AUTO_GEN.get(uid, 0),
+        "mono_start": now_m,
+        "last_poll": now_m,
+        "active_sec": 0.0,
+        "last_pos": 0.0,
+        "stuck_ticks": 0,
+        "stopped_ticks": 0,
+        "prev_sig": f"yt:{vid}",
+    }
+    print(f"[AUTO] active YT aid={aid} uid={uid} vid={vid} dur={dur:.1f}s chat={_ACTIVE_YT_TRACK[aid]['chat_id']}")
+
+
+async def _clear_yt_active(uid: int):
+    uid = int(uid)
+    for aid, rec in list(_ACTIVE_YT_TRACK.items()):
+        if int(rec.get("uid", -1)) == uid:
+            _ACTIVE_YT_TRACK.pop(aid, None)
+    try:
+        pdoc = await db.get_default_player(uid)
+        if pdoc:
+            _ACTIVE_YT_TRACK.pop(pdoc["_id"], None)
+    except Exception:
+        pass
+
+
+async def _play_next_or_autoplay(uid: int, aid: str, prev_vid: str = "", chat_id: int = None, edit_msg=None, is_auto_event: bool = False):
+    uid = int(uid)
+    gen = _AUTO_GEN.get(uid, 0)
+    rec = _ACTIVE_YT_TRACK.get(aid) or {}
+    target_chat = int(chat_id or rec.get("chat_id") or _LAST_YT_CHAT.get(uid) or uid)
+
+    was_yt = (
+        str(prev_vid or "").startswith("yt:")
+        or bool(rec)
+        or (bool(yt_mgr.get_current(uid) or getattr(engine, "current_yt_track", {}).get(aid)) and not str(prev_vid or "").startswith(("v_", "voice:")))
+    )
+    yt_ap = await _is_yt_autoplay(uid)
+    print(f"[AUTO] next check uid={uid} aid={aid} prev={prev_vid!r} was_yt={was_yt} yt_ap={yt_ap} chat={target_chat}")
+
+    # Explicit YouTube queue (sirf YT song ke baad queue chalegi)
     nxt_yt = yt_mgr.pop_next(uid) if was_yt else None
     if nxt_yt:
+        _ACTIVE_YT_TRACK.pop(aid, None)
         _stop_live(uid)
         return await _play_yt_now_with_status(
             uid, aid, nxt_yt, target_chat,
@@ -763,19 +865,32 @@ async def _play_next_or_autoplay(uid: int, aid: str, prev_vid: str = "", chat_id
             by_name=nxt_yt.get("by", ""),
         )
 
-    s = await db.get_settings(uid)
-
-    # Saved voice / random clip par autoplay bilkul band — seedha stop
-    if was_yt and (await _is_yt_autoplay(uid)):
-        _stop_live(uid)
-        seed_t = yt_mgr.get_current(uid) or engine.current_yt_track.get(aid) or _LAST_YT_SEED.get(int(uid)) or {}
+    # Saved voice / random clip par autoplay bilkul band
+    if was_yt and yt_ap:
+        seed_t = yt_mgr.get_current(uid) or getattr(engine, "current_yt_track", {}).get(aid) or rec or _LAST_YT_SEED.get(uid) or {}
         base_title = str(seed_t.get("title") or "")
-        base_vid = str(seed_t.get("vid") or str(prev_vid).split(":")[-1] or "").strip()
-        wait = await bot.send_message(
-            target_chat,
-            f"✨ <b>ᴀᴜᴛᴏᴘʟᴀʏ</b>\n✦ <b>ꜱᴇᴀʀᴄʜɪɴɢ ʀᴇʟᴀᴛᴇᴅ ᴍᴜꜱɪᴄ...</b>\n<code>{_bar_txt(10)} 10%</code>",
-            parse_mode=ParseMode.HTML,
-        )
+        raw_vid = str(seed_t.get("vid") or "")
+        if not raw_vid and ":" in str(prev_vid or ""):
+            raw_vid = str(prev_vid).split(":")[-1]
+        base_vid = raw_vid.strip()
+
+        _ACTIVE_YT_TRACK.pop(aid, None)
+        _stop_live(uid)
+        try:
+            wait = await bot.send_message(
+                target_chat,
+                f"✨ <b>ᴀᴜᴛᴏᴘʟᴀʏ</b>\n✦ <b>ꜱᴇᴀʀᴄʜɪɴɢ ʀᴇʟᴀᴛᴇᴅ ᴍᴜꜱɪᴄ...</b>\n<code>{_bar_txt(10)} 10%</code>",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception as e:
+            print(f"[AUTO] send wait err chat={target_chat}: {type(e).__name__}: {e}")
+            wait = await bot.send_message(
+                uid,
+                f"✨ <b>ᴀᴜᴛᴏᴘʟᴀʏ</b>\n✦ <b>ꜱᴇᴀʀᴄʜɪɴɢ ʀᴇʟᴀᴛᴇᴅ ᴍᴜꜱɪᴄ...</b>\n<code>{_bar_txt(10)} 10%</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            target_chat = uid
+
         _prog = await _make_status_cb(wait, "ᴀᴜᴛᴏᴘʟᴀʏ")
         track, s_err = await _search_fresh_yt(uid, base_title=base_title, base_vid=base_vid, on_progress=_prog)
         if _AUTO_GEN.get(uid, 0) != gen:
@@ -794,21 +909,24 @@ async def _play_next_or_autoplay(uid: int, aid: str, prev_vid: str = "", chat_id
                 return False, "Cancelled"
             if ok:
                 _push_recent(_RECENT_YT, uid, track.get("vid", ""), limit=30)
-                _LAST_YT_SEED[int(uid)] = {"vid": str(track.get("vid") or ""), "title": str(track.get("title") or "")}
-                yt_mgr.current[int(uid)] = track
+                _LAST_YT_SEED[uid] = {"vid": str(track.get("vid") or ""), "title": str(track.get("title") or "")}
+                yt_mgr.current[uid] = track
                 await _present_yt_card(uid, track, chat_id=target_chat, edit_msg=wait, by_name="AUTOPLAY")
                 return True, f"Autoplay: {track['title']}"
+            print(f"[AUTO] play err: {m}")
             try:
                 await wait.edit_text(f"✨ <b>ᴀᴜᴛᴏᴘʟᴀʏ ᴇʀʀᴏʀ</b>\n<code>{_esc(m)}</code>", parse_mode=ParseMode.HTML)
             except Exception:
                 pass
             return False, m
+        print(f"[AUTO] search err: {s_err}")
         try:
             await wait.edit_text(f"✨ <b>ᴀᴜᴛᴏᴘʟᴀʏ</b>\n<code>{_esc(s_err)}</code>", parse_mode=ParseMode.HTML)
         except Exception:
             pass
 
-    yt_mgr.current.pop(int(uid), None)
+    _ACTIVE_YT_TRACK.pop(aid, None)
+    yt_mgr.current.pop(uid, None)
     await engine.stop_audio(uid, aid)
     _stop_live(uid)
     if edit_msg is not None and not is_auto_event and was_yt:
@@ -816,63 +934,162 @@ async def _play_next_or_autoplay(uid: int, aid: str, prev_vid: str = "", chat_id
         await _edit_existing_msg(edit_msg, cap, mk, photo_path=None)
     return False, "Stopped."
 
-async def _handle_track_end(uid: int, aid: str, prev_vid: str):
-    if not db.is_allowed_cached(uid):
+
+async def _handle_track_end(uid: int, aid: str, prev_vid: str = ""):
+    uid = int(uid)
+    if uid != int(OWNER_ID) and not db.is_allowed_cached(uid):
+        print(f"[AUTO] skip unauthorized uid={uid}")
         return
-    lock = _AUTO_LOCKS.setdefault(int(uid), asyncio.Lock())
+    lock = _AUTO_LOCKS.setdefault(uid, asyncio.Lock())
     if lock.locked():
+        print(f"[AUTO] skip locked uid={uid}")
         return
-    sig = (aid, str(prev_vid or ""), round(float(engine.started_at.get(aid, 0.0) or 0.0), 1))
-    if _LAST_ENDED_SIG.get(int(uid)) == sig:
+    rec = _ACTIVE_YT_TRACK.get(aid) or {}
+    eff_prev = str(prev_vid or rec.get("prev_sig") or "")
+    if rec and not eff_prev.startswith("yt:"):
+        eff_prev = rec.get("prev_sig") or f"yt:{rec.get('vid') or ''}"
+    sig = (aid, eff_prev, _AUTO_GEN.get(uid, 0), int(rec.get("mono_start", 0)))
+    if _LAST_ENDED_SIG.get(uid) == sig:
+        print(f"[AUTO] skip duplicate sig={sig}")
         return
     async with lock:
-        _LAST_ENDED_SIG[int(uid)] = sig
+        _LAST_ENDED_SIG[uid] = sig
         try:
             info = LIVE_MSG.get(uid)
-            target_chat = info["chat_id"] if info else uid
-            await _play_next_or_autoplay(uid, aid, prev_vid, chat_id=target_chat, edit_msg=None, is_auto_event=True)
+            target_chat = int(
+                (rec.get("chat_id") if rec else None)
+                or (info["chat_id"] if info else None)
+                or _LAST_YT_CHAT.get(uid)
+                or uid
+            )
+            print(f"[AUTO] firing end uid={uid} aid={aid} prev={eff_prev!r} chat={target_chat}")
+            await _play_next_or_autoplay(uid, aid, eff_prev, chat_id=target_chat, edit_msg=None, is_auto_event=True)
         except Exception as e:
-            print(f"[autoplay end err] {type(e).__name__}: {e}")
+            print(f"[AUTO] handle err {type(e).__name__}: {e}")
 
 
 async def _track_end_watcher():
+    print("[AUTO] _track_end_watcher started")
     while True:
-        await asyncio.sleep(2.0)
+        await asyncio.sleep(1.5)
         try:
-            for aid, is_pl in list(engine.playing.items()):
+            now_m = time.monotonic()
+            # 1) Currently playing YT tracks sync karo
+            for aid, is_pl in list(getattr(engine, "playing", {}).items()):
                 if not is_pl:
                     continue
-                if engine.is_paused.get(aid) or not engine.in_vc.get(aid):
+                uid = getattr(engine, "acc_owner", {}).get(aid)
+                if not uid:
                     continue
-                if time.monotonic() < float(engine.ignore_end_until.get(aid, 0.0) or 0.0):
+                uid = int(uid)
+                if not _is_aid_yt(uid, aid):
+                    _ACTIVE_YT_TRACK.pop(aid, None)
                     continue
-                uid = engine.acc_owner.get(aid)
-                if not uid or not db.is_allowed_cached(uid):
+                ct = yt_mgr.get_current(uid) or getattr(engine, "current_yt_track", {}).get(aid) or {}
+                vid = str(ct.get("vid") or "")
+                dur = _dur_to_sec(ct.get("duration")) or float(getattr(engine, "duration", {}).get(aid) or 0.0)
+                rec = _ACTIVE_YT_TRACK.get(aid)
+                if not rec or (vid and rec.get("vid") and rec.get("vid") != vid):
+                    info = LIVE_MSG.get(uid)
+                    ch = (info["chat_id"] if info else None) or _LAST_YT_CHAT.get(uid) or uid
+                    _ACTIVE_YT_TRACK[aid] = {
+                        "uid": uid,
+                        "vid": vid,
+                        "title": str(ct.get("title") or ""),
+                        "dur": dur,
+                        "chat_id": int(ch),
+                        "gen": _AUTO_GEN.get(uid, 0),
+                        "mono_start": now_m,
+                        "last_poll": now_m,
+                        "active_sec": 0.0,
+                        "last_pos": 0.0,
+                        "stuck_ticks": 0,
+                        "stopped_ticks": 0,
+                        "prev_sig": f"yt:{vid}",
+                    }
+                    print(f"[AUTO] synced YT aid={aid} uid={uid} vid={vid} dur={dur:.1f}s")
+                elif dur > 0 and rec.get("dur", 0) <= 0:
+                    rec["dur"] = dur
+
+            # 2) Tracked YT songs check karo ki khatam hue ya nahi
+            for aid, rec in list(_ACTIVE_YT_TRACK.items()):
+                uid = int(rec["uid"])
+                if uid != int(OWNER_ID) and not db.is_allowed_cached(uid):
+                    _ACTIVE_YT_TRACK.pop(aid, None)
                     continue
-                prev_vid = str(engine.current_vid.get(aid, ""))
-                dur = float(engine.duration.get(aid) or 0.0)
-                if dur <= 0 and prev_vid.startswith("yt:"):
-                    ct = yt_mgr.get_current(uid)
+                if rec.get("gen") != _AUTO_GEN.get(uid, 0):
+                    _ACTIVE_YT_TRACK.pop(aid, None)
+                    continue
+                if _is_end_ignored(aid):
+                    rec["last_poll"] = now_m
+                    continue
+                if getattr(engine, "is_paused", {}).get(aid):
+                    rec["last_poll"] = now_m
+                    continue
+
+                is_pl = bool(getattr(engine, "playing", {}).get(aid))
+                in_vc = bool(getattr(engine, "in_vc", {}).get(aid))
+                dur = float(rec.get("dur") or getattr(engine, "duration", {}).get(aid) or 0.0)
+                if dur > 0:
+                    rec["dur"] = dur
+                try:
+                    pos = float(engine.get_position(aid) or 0.0)
+                except Exception:
+                    pos = 0.0
+
+                dt = max(0.0, min(10.0, now_m - float(rec.get("last_poll") or now_m)))
+                rec["last_poll"] = now_m
+                if is_pl:
+                    rec["active_sec"] = float(rec.get("active_sec") or 0.0) + dt
+                    rec["stopped_ticks"] = 0
+                    if abs(pos - float(rec.get("last_pos") or 0.0)) < 0.05:
+                        rec["stuck_ticks"] = int(rec.get("stuck_ticks") or 0) + 1
+                    else:
+                        rec["stuck_ticks"] = 0
+                    rec["last_pos"] = pos
+                else:
+                    rec["stopped_ticks"] = int(rec.get("stopped_ticks") or 0) + 1
+
+                ended = False
+                reason = ""
+                elapsed_start = now_m - float(rec.get("mono_start") or now_m)
+
+                if (not is_pl) and elapsed_start >= 5.0 and (in_vc or rec["active_sec"] >= 3.0) and rec["stopped_ticks"] >= 1:
+                    ended, reason = True, "playing_flipped_false"
+                elif is_pl and dur >= 3.0 and (pos >= dur - 0.5):
+                    ended, reason = True, f"pos_end({pos:.1f}/{dur:.1f})"
+                elif is_pl and dur >= 10.0 and pos >= dur - 10.0 and rec["stuck_ticks"] >= 2:
+                    ended, reason = True, f"pos_stuck({pos:.1f}/{dur:.1f})"
+                elif is_pl and dur >= 5.0 and rec["active_sec"] >= dur + 1.5:
+                    ended, reason = True, f"wall_end({rec['active_sec']:.1f}/{dur:.1f})"
+
+                if not ended:
+                    continue
+
+                prev_vid = rec.get("prev_sig") or f"yt:{rec.get('vid') or ''}"
+                if getattr(engine, "loop_mode", {}).get(aid):
+                    ct = yt_mgr.get_current(uid) or getattr(engine, "current_yt_track", {}).get(aid)
                     if ct:
-                        dur = _dur_to_sec(ct.get("duration"))
-                if dur < 3.0:
+                        print(f"[AUTO] looping YT aid={aid} reason={reason}")
+                        await engine.play_yt_track(uid, ct, aid=aid)
+                        rec["mono_start"] = time.monotonic()
+                        rec["last_poll"] = rec["mono_start"]
+                        rec["active_sec"] = 0.0
+                        rec["last_pos"] = 0.0
+                        rec["stuck_ticks"] = 0
+                        rec["stopped_ticks"] = 0
                     continue
-                pos = float(engine.get_position(aid) or 0.0)
-                if pos >= dur + 1.5:
-                    if engine.loop_mode.get(aid):
-                        if prev_vid.startswith("yt:") and engine.current_yt_track.get(aid):
-                            await engine.play_yt_track(uid, engine.current_yt_track[aid], aid=aid)
-                        elif engine.current_vdoc.get(aid):
-                            await engine.play_voice(uid, engine.current_vdoc[aid], aid=aid, start_sec=0.0)
-                        continue
+
+                print(f"[AUTO] detected end aid={aid} uid={uid} reason={reason}")
+                if aid in getattr(engine, "playing", {}):
                     engine.playing[aid] = False
+                if aid in getattr(engine, "is_paused", {}):
                     engine.is_paused[aid] = False
-                    asyncio.create_task(_handle_track_end(uid, aid, prev_vid))
+                asyncio.create_task(_handle_track_end(uid, aid, prev_vid))
         except asyncio.CancelledError:
             break
         except Exception as e:
-            print(f"[end watcher err] {e}")
-
+            print(f"[AUTO] watcher err {type(e).__name__}: {e}")
 
 async def _start_yt_track(uid: int, query: str, mode: str = "audio", chat_id: int = None, by_name: str = ""):
     mode_lbl = "ᴠɪᴅᴇᴏ" if mode == "video" else "ᴀᴜᴅɪᴏ"
@@ -1414,6 +1631,7 @@ async def on_cb(_, cb):
         await _toast(cb, "Saved voice par autoplay band hai.")
     elif data.startswith("p:stop:"):
         _AUTO_GEN[uid] = _AUTO_GEN.get(uid, 0) + 1
+        await _clear_yt_active(uid)
         v = await db.get_voice(uid, data.split(":")[2])
         pdoc = await db.get_default_player(uid)
         m = (await engine.stop_audio(uid, pdoc["_id"]))[1] if pdoc else "VC Joiner Account nahi hai."
@@ -1540,6 +1758,7 @@ async def on_cb(_, cb):
         await _toast(cb, m)
     elif data == "yt:stop":
         _AUTO_GEN[uid] = _AUTO_GEN.get(uid, 0) + 1
+        await _clear_yt_active(uid)
         pdoc = await db.get_default_player(uid)
         yt_mgr.clear(uid)
         _stop_live(uid)
@@ -1640,6 +1859,7 @@ async def on_cb(_, cb):
             await bot.send_message(cb.message.chat.id, _esc(m))
     elif data == "vc:stop":
         _AUTO_GEN[uid] = _AUTO_GEN.get(uid, 0) + 1
+        await _clear_yt_active(uid)
         yt_mgr.clear(uid)
         _stop_live(uid)
         pdoc = await db.get_default_player(uid)
