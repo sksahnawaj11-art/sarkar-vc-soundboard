@@ -1175,3 +1175,593 @@ async def speak_in_vc(engine, owner_uid, chat_id, audio_path, dur, yt_mgr=None):
             except Exception as re_err:
                 print(f"[VOICE_AI] resume/mute err: {re_err}")
 # === AUTO MIC TOGGLE END ===
+
+
+# === SARKAR FAST EMOTION CONV START ===
+import http.client, threading, unicodedata as _ud2
+
+_NAME_TTL = 180.0
+_CONV_TTL = 120.0
+_CONV_UNTIL = {}
+_CONV_HIST = {}
+_CALL_CACHE = {}
+_TLS = threading.local()
+
+_SC_MAP = str.maketrans(
+    "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ",
+    "abcdefghijklmnopqrstuvwxyz",
+)
+_FANCY_MAP = str.maketrans({
+    "ℓ": "l", "ρ": "p", "β": "b", "ß": "b", "є": "e", "ε": "e", "ℯ": "e",
+    "α": "a", "σ": "o", "ο": "o", "ι": "i", "υ": "u", "κ": "k", "η": "n",
+    "τ": "t", "χ": "x", "ү": "y", "γ": "y", "ω": "w", "ν": "v", "μ": "m",
+    "м": "m", "н": "h", "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
+    "у": "y", "х": "x", "і": "i", "ѕ": "s", "ј": "j", "ɡ": "g", "ı": "i",
+    "в": "b", "к": "k", "т": "t", "я": "r", "ℛ": "R", "ℬ": "B", "ℰ": "E",
+    "ℱ": "F", "ℋ": "H", "ℐ": "I", "ℒ": "L", "ℳ": "M", "ℴ": "o", "ℊ": "g",
+    "ʀ": "r", "ᴤ": "s", "ꞯ": "q", "ꜱ": "s",
+})
+_SLEEP_RE = re.compile(
+    r"\b(bye|tata|good\s*night|chup|so\s*ja|so\s*jao|bas\s*kar|bas\s*karo|"
+    r"band\s*kar|stop\s*talking|baad\s*mein\s*baat|chal\s*bye)\b",
+    re.I,
+)
+
+
+def _tls_post(host, path, body, headers, timeout=14):
+    conns = getattr(_TLS, "conns", None)
+    if conns is None:
+        conns = {}
+        _TLS.conns = conns
+    for attempt in range(2):
+        conn = conns.get(host)
+        if conn is None:
+            conn = http.client.HTTPSConnection(host, timeout=timeout)
+            conns[host] = conn
+        try:
+            hdrs = dict(headers or {})
+            hdrs.setdefault("Connection", "keep-alive")
+            conn.request("POST", path, body=body, headers=hdrs)
+            resp = conn.getresponse()
+            data = resp.read()
+            if resp.will_close:
+                conn.close()
+                conns.pop(host, None)
+            return resp.status, data, ""
+        except Exception as e:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conns.pop(host, None)
+            if attempt == 1:
+                return 0, b"", str(e)[:80]
+    return 0, b"", "conn err"
+
+
+def _clean_unicode(s):
+    t = _ud2.normalize("NFKC", str(s or ""))
+    return t.translate(_SC_MAP).translate(_FANCY_MAP)
+
+
+def _speaker_name(user):
+    if user is None:
+        return "Dost"
+    fn = str(getattr(user, "first_name", "") or "").strip()
+    ln = str(getattr(user, "last_name", "") or "").strip()
+    cleaned = _clean_unicode(f"{fn} {ln}".strip())
+    cleaned = re.sub(r"[^A-Za-z0-9\u0900-\u097f ]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) >= 2:
+        return " ".join(cleaned.split()[:3])[:25]
+    un = str(getattr(user, "username", "") or "").strip()
+    if un:
+        part = re.split(r"[_\d]+", un)[0].strip()
+        if len(part) >= 2:
+            return part[:20]
+    return "Dost"
+
+
+def _conv_key(cid, spk):
+    return (int(cid), re.sub(r"\s+", " ", str(spk or "dost").strip().lower()))
+
+
+def is_in_conv(cid, spk):
+    if not is_enabled():
+        return False
+    k = _conv_key(cid, spk)
+    exp = _CONV_UNTIL.get(k, 0.0)
+    if exp > time.monotonic():
+        return True
+    _CONV_UNTIL.pop(k, None)
+    _CONV_HIST.pop(k, None)
+    return False
+
+
+def get_conv_history(cid, spk):
+    if not is_in_conv(cid, spk):
+        return []
+    return list(_CONV_HIST.get(_conv_key(cid, spk), []))
+
+
+def update_conv(cid, spk, heard, reply, end_chat=False):
+    k = _conv_key(cid, spk)
+    if end_chat:
+        _CONV_UNTIL.pop(k, None)
+        _CONV_HIST.pop(k, None)
+        return
+    _CONV_UNTIL[k] = time.monotonic() + _CONV_TTL
+    h = _CONV_HIST.setdefault(k, [])
+    if heard and reply:
+        h.append((str(heard)[:160], str(reply)[:180]))
+        if len(h) > 6:
+            del h[:-6]
+
+
+def clear_conv(cid=None):
+    if cid is None:
+        _CONV_UNTIL.clear()
+        _CONV_HIST.clear()
+        return
+    ci = int(cid)
+    for k in [x for x in _CONV_UNTIL if x[0] == ci]:
+        _CONV_UNTIL.pop(k, None)
+        _CONV_HIST.pop(k, None)
+
+
+_EMOTION_CFG = {
+    "happy":   {"rate": "+10%", "pitch": "+6Hz",  "stab": 0.28, "sim": 0.80, "style": 0.65},
+    "laugh":   {"rate": "+12%", "pitch": "+9Hz",  "stab": 0.22, "sim": 0.78, "style": 0.80},
+    "excited": {"rate": "+15%", "pitch": "+10Hz", "stab": 0.24, "sim": 0.78, "style": 0.85},
+    "sad":     {"rate": "-10%", "pitch": "-8Hz",  "stab": 0.35, "sim": 0.82, "style": 0.60},
+    "teasing": {"rate": "+8%",  "pitch": "+5Hz",  "stab": 0.26, "sim": 0.78, "style": 0.70},
+    "calm":    {"rate": "+6%",  "pitch": "+0Hz",  "stab": 0.45, "sim": 0.78, "style": 0.30},
+}
+
+
+def _post_gemini_sync(parts, history=None):
+    global _KEY_IDX
+    keys = _gemini_keys()
+    if not keys:
+        return None, "GEMINI_API_KEY missing"
+    model = os.environ.get("GEMINI_MODEL", "gemini-flash-lite-latest").strip() or "gemini-flash-lite-latest"
+    contents = []
+    for hu, ha in (history or [])[-6:]:
+        if hu and ha:
+            contents.append({"role": "user", "parts": [{"text": str(hu)}]})
+            contents.append({"role": "model", "parts": [{"text": str(ha)}]})
+    contents.append({"role": "user", "parts": parts})
+    payload = json.dumps({
+        "contents": contents,
+        "generationConfig": {"temperature": 0.82, "maxOutputTokens": 115},
+    }).encode("utf-8")
+    last_err = "error"
+    for attempt in range(len(keys)):
+        idx = (_KEY_IDX + attempt) % len(keys)
+        path = f"/v1beta/models/{model}:generateContent?key={keys[idx]}"
+        st, raw, err = _tls_post(
+            "generativelanguage.googleapis.com", path, payload,
+            {"Content-Type": "application/json"}, timeout=12,
+        )
+        if st == 200 and raw:
+            try:
+                data = json.loads(raw.decode("utf-8"))
+                _KEY_IDX = (idx + 1) % len(keys)
+                cands = data.get("candidates") or []
+                if not cands:
+                    return None, "empty"
+                txt = "".join(p.get("text", "") for p in ((cands[0].get("content") or {}).get("parts") or []))
+                return txt.strip(), ""
+            except Exception as e:
+                last_err = str(e)[:60]
+                continue
+        last_err = err or f"HTTP {st}"
+    return None, last_err
+
+
+def _build_fast_prompt(asst_name, spk, names, user_text="", is_reply=False, in_conv=False):
+    nm_str = ", ".join(names or [asst_name])
+    base = (
+        f"You are {asst_name}, a warm emotional real Indian friend talking live on Telegram VC. "
+        f"Caller exact name: {spk}. Always use this name naturally when greeting or addressing them.\n"
+        "Speak like a real human (never AI/robotic), 1 short lively sentence (max 16 words). "
+        "Match mood with expressive words (like 'हाहा अरे वाह!', 'अरे यार...', 'ओहो', 'Haha!', 'Aww no!'), NO brackets like [laughs], NO emojis.\n"
+        "Language rule: English -> lang='en' casual English. Hindi/Hinglish -> lang='hi' everyday spoken Hindi in Devanagari.\n"
+        "Pick emotion from: happy, laugh, excited, sad, teasing, calm.\n"
+        "If user says bye/good night/chup/so ja/bas karo, set end_chat=true with a warm bye.\n"
+    )
+    if user_text:
+        return base + f"User said: {user_text!r}\n" + (
+            'Return ONLY JSON: {"triggered":true,"lang":"en"|"hi","emotion":"...","end_chat":false|true,"reply":"..."}'
+        )
+    trig_rule = (
+        "Since active chat is ON (or direct reply), set triggered=true unless audio is pure noise/silence."
+        if (in_conv or is_reply) else
+        f"Set triggered=true ONLY if caller says your name ({nm_str}, even slightly mispronounced); else false."
+    )
+    return base + trig_rule + (
+        '\nReturn ONLY JSON: {"triggered":true|false,"lang":"en"|"hi","emotion":"...","end_chat":false|true,"heard":"...","reply":"..."}'
+    )
+
+
+def _norm_emo(val):
+    e = str(val or "calm").strip().lower()
+    return e if e in _EMOTION_CFG else "calm"
+
+
+async def think_from_text(assistant_name, speaker_name, user_text, in_conv=False, history=None, names=None):
+    p = _build_fast_prompt(assistant_name, speaker_name, names or [assistant_name], user_text=user_text, in_conv=in_conv)
+    raw, err = await asyncio.to_thread(_post_gemini_sync, [{"text": p}], history)
+    if not raw:
+        return None, err
+    obj = _parse_json_obj(raw)
+    if obj and obj.get("reply"):
+        return {
+            "triggered": True,
+            "lang": "en" if str(obj.get("lang", "")).lower().startswith("en") else "hi",
+            "emotion": _norm_emo(obj.get("emotion")),
+            "end_chat": bool(obj.get("end_chat", False)),
+            "reply": str(obj["reply"]).strip(),
+            "heard": str(user_text).strip(),
+        }, ""
+    return None, "bad json"
+
+
+async def think_from_audio(assistant_name, names, speaker_name, audio_bytes, mime_type="audio/ogg", is_reply=False, in_conv=False, history=None):
+    p = _build_fast_prompt(assistant_name, speaker_name, names, is_reply=is_reply, in_conv=in_conv)
+    parts = [
+        {"text": p},
+        {"inline_data": {"mime_type": mime_type, "data": base64.b64encode(audio_bytes).decode("ascii")}},
+    ]
+    raw, err = await asyncio.to_thread(_post_gemini_sync, parts, history)
+    if not raw:
+        return None, err
+    obj = _parse_json_obj(raw)
+    if not obj:
+        return None, "bad json"
+    return {
+        "triggered": bool(obj.get("triggered", False)),
+        "lang": "en" if str(obj.get("lang", "")).lower().startswith("en") else "hi",
+        "emotion": _norm_emo(obj.get("emotion")),
+        "end_chat": bool(obj.get("end_chat", False)),
+        "reply": str(obj.get("reply") or "").strip(),
+        "heard": str(obj.get("heard") or "").strip(),
+    }, ""
+
+
+def _clean_tts_text(text):
+    s = re.sub(r"\[[^\]]*\]", " ", str(text or ""))
+    s = re.sub(r"[*_`~#<>]+", " ", s)
+    s = re.sub(r"https?://\S+", "", s)
+    s = re.sub(r"[\U00010000-\U0010ffff\u2600-\u27bf]+", "", s)
+    return re.sub(r"\s+", " ", s).strip()[:300]
+
+
+def _elevenlabs_sync(text, out_path, emotion="calm"):
+    api_key = os.environ.get("ELEVENLABS_API_KEY", "").strip()
+    voice_id = os.environ.get("ELEVENLABS_VOICE_ID", "").strip()
+    if not (api_key and voice_id):
+        return False, "not configured"
+    em = _EMOTION_CFG.get(_norm_emo(emotion), _EMOTION_CFG["calm"])
+    model_id = os.environ.get("ELEVENLABS_MODEL", "eleven_multilingual_v2").strip()
+    path = f"/v1/text-to-speech/{voice_id}"
+    hdrs = {"xi-api-key": api_key, "Content-Type": "application/json", "Accept": "audio/mpeg"}
+    bodies = [
+        {"text": text, "model_id": model_id, "voice_settings": {
+            "stability": em["stab"], "similarity_boost": em["sim"],
+            "style": em["style"], "use_speaker_boost": True,
+        }},
+        {"text": text, "model_id": model_id, "voice_settings": {
+            "stability": em["stab"], "similarity_boost": em["sim"],
+        }},
+    ]
+    for b in bodies:
+        st, data, err = _tls_post("api.elevenlabs.io", path, json.dumps(b).encode("utf-8"), hdrs, timeout=15)
+        if st == 200 and data and len(data) > 400:
+            with open(out_path, "wb") as f:
+                f.write(data)
+            return True, ""
+        if st != 400:
+            return False, err or f"HTTP {st}"
+    return False, "HTTP 400"
+
+
+async def synthesize_speech(text, lang="hi", gender=None, emotion="calm"):
+    clean = _clean_tts_text(text)
+    if not clean:
+        return None, "empty text"
+    fd, out_path = tempfile.mkstemp(prefix="sarkar_vai_", suffix=".mp3")
+    os.close(fd)
+    ok_el, _ = await asyncio.to_thread(_elevenlabs_sync, clean, out_path, emotion)
+    if ok_el and os.path.isfile(out_path) and os.path.getsize(out_path) > 500:
+        return out_path, ""
+    try:
+        import edge_tts
+    except Exception as e:
+        _rm_file(out_path)
+        return None, f"edge-tts missing: {e}"
+    em = _EMOTION_CFG.get(_norm_emo(emotion), _EMOTION_CFG["calm"])
+    voice = _pick_voice(lang, gender)
+    try:
+        comm = edge_tts.Communicate(clean, voice, rate=em["rate"], pitch=em["pitch"])
+    except TypeError:
+        try:
+            comm = edge_tts.Communicate(clean, voice, rate=em["rate"])
+        except TypeError:
+            comm = edge_tts.Communicate(clean, voice)
+    try:
+        await asyncio.wait_for(comm.save(out_path), timeout=16.0)
+        if os.path.isfile(out_path) and os.path.getsize(out_path) > 300:
+            return out_path, ""
+        _rm_file(out_path)
+        return None, "empty tts"
+    except Exception as e:
+        _rm_file(out_path)
+        return None, f"tts err: {str(e)[:80]}"
+
+
+async def _set_vc_mic(engine, aid, ptg, chat_id, muted: bool):
+    cid = int(chat_id)
+    async def _ptg_call():
+        for mn in (("mute", "mute_stream") if muted else ("unmute", "unmute_stream")):
+            fn = getattr(ptg, mn, None)
+            if callable(fn):
+                try:
+                    await fn(cid)
+                    return
+                except Exception:
+                    pass
+
+    async def _raw_call():
+        cli = await _find_pyro_for_ptg(engine, aid, ptg)
+        if cli is None:
+            return
+        try:
+            from pyrogram import raw as _raw
+            call = _CALL_CACHE.get(cid)
+            if call is None:
+                peer = await cli.resolve_peer(cid)
+                if isinstance(peer, _raw.types.InputPeerChannel):
+                    ch = _raw.types.InputChannel(channel_id=peer.channel_id, access_hash=peer.access_hash)
+                    full = await cli.invoke(_raw.functions.channels.GetFullChannel(channel=ch))
+                elif isinstance(peer, _raw.types.InputChannel):
+                    full = await cli.invoke(_raw.functions.channels.GetFullChannel(channel=peer))
+                elif isinstance(peer, _raw.types.InputPeerChat):
+                    full = await cli.invoke(_raw.functions.messages.GetFullChat(chat_id=peer.chat_id))
+                else:
+                    return
+                call = getattr(getattr(full, "full_chat", None), "call", None)
+                if call is None:
+                    return
+                _CALL_CACHE[cid] = call
+            try:
+                await cli.invoke(_raw.functions.phone.EditGroupCallParticipant(
+                    call=call, participant=_raw.types.InputPeerSelf(), muted=bool(muted),
+                ))
+            except Exception as e1:
+                if "invalid" in str(e1).lower() or "call" in str(e1).lower():
+                    _CALL_CACHE.pop(cid, None)
+        except Exception:
+            _CALL_CACHE.pop(cid, None)
+
+    await asyncio.gather(_ptg_call(), _raw_call(), return_exceptions=True)
+
+
+async def speak_in_vc(engine, owner_uid, chat_id, audio_path, dur, yt_mgr=None):
+    aid, ptg = _find_active_pair(engine, chat_id)
+    if not (aid and ptg):
+        return False, "vc_inactive"
+    stream = _build_stream(audio_path)
+    if stream is None:
+        return False, "no_stream_cls"
+    lock = _SPEAK_LOCKS.setdefault(aid, asyncio.Lock())
+    async with lock:
+        pl_map = getattr(engine, "playing", {})
+        pz_map = getattr(engine, "is_paused", {})
+        ig_map = getattr(engine, "ignore_end_until", None)
+        was_playing = bool(pl_map.get(aid))
+        was_paused = bool(pz_map.get(aid))
+        cur_yt = (getattr(engine, "current_yt_track", None) or {}).get(aid) or (
+            yt_mgr.get_current(int(owner_uid)) if yt_mgr is not None else None
+        )
+        cur_vdoc = (getattr(engine, "current_vdoc", None) or {}).get(aid)
+        prev_src = _extract_resume_path(cur_yt, cur_vdoc) if was_playing else None
+        try:
+            pos = float(engine.get_position(aid) or 0.0) if was_playing else 0.0
+        except Exception:
+            pos = 0.0
+        old_ig = float(ig_map.get(aid, 0.0) or 0.0) if isinstance(ig_map, dict) else 0.0
+        now_fn = time.time if old_ig > 1_000_000_000 else time.monotonic
+        try:
+            if isinstance(ig_map, dict):
+                ig_map[aid] = now_fn() + dur + 4.0
+            if isinstance(pz_map, dict):
+                pz_map[aid] = True
+            await _set_vc_mic(engine, aid, ptg, chat_id, muted=False)
+            await _inject_stream(ptg, chat_id, stream)
+            await asyncio.sleep(dur + 0.15)
+            return True, "ok"
+        except Exception as e:
+            print(f"[VOICE_AI] VC speak err: {type(e).__name__}: {e}")
+            return False, str(e)[:80]
+        finally:
+            try:
+                if was_playing and not was_paused:
+                    resumed = False
+                    if prev_src:
+                        rs = _build_stream(prev_src, seek_sec=pos)
+                        if rs is not None:
+                            await _inject_stream(ptg, chat_id, rs)
+                            resumed = True
+                    if not resumed and cur_yt and callable(getattr(engine, "play_yt_track", None)):
+                        await engine.play_yt_track(int(owner_uid), cur_yt, aid=aid)
+                    if isinstance(pl_map, dict):
+                        pl_map[aid] = True
+                    if isinstance(pz_map, dict):
+                        pz_map[aid] = False
+                    if isinstance(ig_map, dict):
+                        ig_map[aid] = now_fn() + 2.0
+                else:
+                    await _set_vc_mic(engine, aid, ptg, chat_id, muted=True)
+                    if isinstance(pz_map, dict):
+                        pz_map[aid] = was_paused
+                    if isinstance(pl_map, dict) and not was_playing:
+                        pl_map[aid] = False
+                    if isinstance(ig_map, dict):
+                        ig_map[aid] = old_ig
+            except Exception as re_err:
+                print(f"[VOICE_AI] resume/mute err: {re_err}")
+
+
+async def _reply_cap_bg(bot, msg, cid, cap, parse_mode):
+    kw = {"parse_mode": parse_mode} if parse_mode is not None else {}
+    try:
+        await msg.reply_text(cap, **kw)
+    except Exception:
+        try:
+            await bot.send_message(cid, cap, **kw)
+        except Exception:
+            pass
+
+
+async def handle_message(bot, db, engine, yt_mgr, msg, owner_id, parse_mode=None):
+    global _ENGINE_REF
+    if engine is not None:
+        _ENGINE_REF = engine
+    if not is_enabled() or msg is None or getattr(msg, "from_user", None) is None:
+        return
+    if getattr(msg.from_user, "is_bot", False):
+        return
+    txt = (getattr(msg, "text", None) or getattr(msg, "caption", None) or "").strip()
+    if txt.startswith("/"):
+        return
+    voice = getattr(msg, "voice", None) or getattr(msg, "audio", None)
+    is_voice = voice is not None
+    if not is_voice and not txt:
+        return
+
+    cid = int(msg.chat.id)
+    spk = _speaker_name(msg.from_user)
+    in_conv = is_in_conv(cid, spk)
+    is_rep = _is_reply_to_us(bot, msg)
+    asst_name, names, _, _ = await _pick_live_assistant(
+        db, owner_id, engine=engine, bot=bot, yt_mgr=yt_mgr, chat_id=cid,
+    )
+    if not names and not (is_rep or in_conv):
+        return
+    if not is_voice and not (is_rep or in_conv or match_wake_text(txt, names)):
+        return
+
+    now = time.monotonic()
+    if now - _LAST_CHAT_HIT.get(cid, 0.0) < 0.8:
+        return
+    _LAST_CHAT_HIT[cid] = now
+
+    hist = get_conv_history(cid, spk) if in_conv else []
+    asst_name = asst_name or "Assistant"
+    tmp_in, mp3_path = None, None
+    try:
+        if is_voice:
+            dur_in = int(getattr(voice, "duration", 0) or 0)
+            sz_in = int(getattr(voice, "file_size", 0) or 0)
+            if dur_in > 25 or sz_in > 2 * 1024 * 1024:
+                return
+            tmp_in = await msg.download()
+            if not tmp_in or not os.path.isfile(tmp_in):
+                return
+            with open(tmp_in, "rb") as f:
+                raw_audio = f.read()
+            mime = "audio/ogg" if getattr(msg, "voice", None) else (getattr(voice, "mime_type", None) or "audio/mpeg")
+            res, err = await think_from_audio(
+                asst_name, names or [asst_name], spk, raw_audio,
+                mime_type=mime, is_reply=is_rep, in_conv=in_conv, history=hist,
+            )
+        else:
+            res, err = await think_from_text(
+                asst_name, spk, txt, in_conv=in_conv, history=hist, names=names or [asst_name],
+            )
+        if not res or not res.get("triggered") or not res.get("reply"):
+            if err:
+                print(f"[VOICE_AI] think err: {err}")
+            return
+
+        reply_txt = res["reply"]
+        heard_txt = res.get("heard") or txt
+        end_chat = bool(res.get("end_chat", False)) or (bool(txt) and bool(_SLEEP_RE.search(txt)))
+        update_conv(cid, spk, heard_txt, reply_txt, end_chat=end_chat)
+        emo = res.get("emotion", "calm")
+        mp3_path, tts_err = await synthesize_speech(reply_txt, lang=res.get("lang", "hi"), emotion=emo)
+        if not mp3_path:
+            print(f"[VOICE_AI] tts err: {tts_err}")
+            return
+        tts_dur = probe_duration(mp3_path)
+        print(f"[VOICE_AI] spk={spk!r} emo={emo} conv={'END' if end_chat else 'ON'}")
+        cap = f"🔊 <b>{_html.escape(asst_name)}:</b> {_html.escape(reply_txt)}"
+        spoke_vc = False
+        if cid < 0 and engine is not None:
+            spoke_vc, _ = await speak_in_vc(engine, owner_id, cid, mp3_path, tts_dur, yt_mgr=yt_mgr)
+        if spoke_vc:
+            asyncio.create_task(_reply_cap_bg(bot, msg, cid, cap, parse_mode))
+        else:
+            await _send_voice_fallback(bot, cid, mp3_path, cap, reply_id=msg.id)
+    except Exception as e:
+        print(f"[VOICE_AI] handle err: {type(e).__name__}: {e}")
+    finally:
+        _rm_file(tmp_in)
+        _rm_file(mp3_path)
+
+
+async def handle_voiceai_cmd(db, msg, owner_id, parse_mode=None):
+    uid = int(getattr(getattr(msg, "from_user", None), "id", 0) or 0)
+    is_allowed = uid == int(owner_id)
+    if not is_allowed and hasattr(db, "is_allowed_cached"):
+        try:
+            is_allowed = bool(db.is_allowed_cached(uid))
+        except Exception:
+            pass
+    if not is_allowed:
+        return
+    parts = (msg.text or "").split(None, 2)
+    sub = parts[1].strip().lower() if len(parts) > 1 else "status"
+    kw = {"parse_mode": parse_mode} if parse_mode is not None else {}
+    cid = int(msg.chat.id) if getattr(msg, "chat", None) else None
+    if sub in ("on", "enable", "1"):
+        set_cfg(enabled=True)
+        out = "✔ <b>Voice AI: ON</b> (Fast + Emotional + 120s chat mode)"
+    elif sub in ("off", "disable", "0"):
+        set_cfg(enabled=False)
+        clear_conv()
+        out = "✖ <b>Voice AI: OFF</b> — ab sab ignore hoga."
+    elif sub in ("end", "sleep", "stop"):
+        clear_conv(cid)
+        out = "😴 <b>Active chat band</b> — ab dobara naam lene par uthega."
+    elif sub in ("male", "boy", "m"):
+        set_cfg(gender="male")
+        out = "🎙 <b>Voice: MALE</b> (Madhur / Prabhat neural)"
+    elif sub in ("female", "girl", "f"):
+        set_cfg(gender="female")
+        out = "🎙 <b>Voice: FEMALE</b> (Swara / Neerja neural)"
+    elif sub in ("refresh", "reload", "sync"):
+        _LIVE_NAME_CACHE.clear()
+        _CALL_CACHE.clear()
+        an, names, raw_full, src = await _pick_live_assistant(db, owner_id, chat_id=cid, force=True)
+        out = f"🔄 <b>Live Name:</b> <code>{_html.escape(raw_full or 'Offline')}</code> | Match: <code>{_html.escape(', '.join(names) or '-')}</code> ({_html.escape(src)})"
+    else:
+        an, names, raw_full, src = await _pick_live_assistant(db, owner_id, chat_id=cid)
+        gk = "OK" if _gemini_keys() else "MISSING"
+        el = "ON" if (os.environ.get("ELEVENLABS_API_KEY") and os.environ.get("ELEVENLABS_VOICE_ID")) else "OFF (edge-tts)"
+        my_nm = _speaker_name(msg.from_user)
+        now = time.monotonic()
+        act = sum(1 for v in _CONV_UNTIL.values() if v > now)
+        out = (
+            f"🎙 <b>Voice AI Status</b>\n"
+            f"▸ State: <b>{'ON' if is_enabled() else 'OFF'}</b> | Active Chats: <b>{act}</b>\n"
+            f"▸ Voice: <b>{get_gender().upper()}</b> | ElevenLabs: <b>{el}</b>\n"
+            f"▸ Your Name: <code>{_html.escape(my_nm)}</code>\n"
+            f"▸ Live Account: <code>{_html.escape(raw_full or 'Offline')}</code>\n"
+            f"▸ Wake Match: <code>{_html.escape(', '.join(names) or 'Waiting')}</code>\n"
+            f"▸ Gemini Key: <b>{gk}</b>\n\n"
+            f"Commands: <code>/voiceai on|off|end|male|female|refresh</code>"
+        )
+    await msg.reply_text(out, **kw)
+# === SARKAR FAST EMOTION CONV END ===
