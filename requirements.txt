@@ -9,3 +9,4 @@ yt-dlp
 aiohttp
 youtube-search-python
 Pillow
+edge-tts

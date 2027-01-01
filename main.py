@@ -2605,6 +2605,25 @@ def _fmt_vc_html(text):
     return _vs3._fmt_html(text)
 # === SARKAR V3 SHIM END ===
 
+# === SARKAR VOICE AI HOOK START ===
+from pyrogram import filters as _vai_filters
+import voice_ai as _vai
+
+@bot.on_message(_vai_filters.command("voiceai"))
+async def _cmd_voiceai(_c, _m):
+    try:
+        await _vai.handle_voiceai_cmd(db, _m, OWNER_ID, parse_mode=ParseMode.HTML)
+    except Exception as _e:
+        print(f"[VOICE_AI] cmd err: {_e}")
+
+@bot.on_message(_vai_filters.text | _vai_filters.voice | _vai_filters.audio, group=5)
+async def _on_voiceai_msg(_c, _m):
+    try:
+        await _vai.handle_message(bot, db, engine, yt_mgr, _m, OWNER_ID, parse_mode=ParseMode.HTML)
+    except Exception as _e:
+        print(f"[VOICE_AI] listener err: {_e}")
+# === SARKAR VOICE AI HOOK END ===
+
 async def main():
     validate_config()
     ensure_silence_file()

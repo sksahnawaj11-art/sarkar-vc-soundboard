@@ -1,0 +1,677 @@
+import asyncio, base64, json, os, re, urllib.error, urllib.request
+
+_CFG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".voice_ai_cfg.json")
+_KEY_IDX = 0
+_SKIP_NAMES = {"vc", "alt", "acc", "account", "player", "tracker", "main", "bot", "assistant"}
+
+_CFG = {
+    "enabled": os.environ.get("VOICE_AI_DEFAULT", "on").strip().lower() not in ("0", "off", "false", "no"),
+    "gender": os.environ.get("VOICE_AI_GENDER", "male").strip().lower(),
+    "names": [x.strip() for x in os.environ.get("ASSISTANT_NAME", "").split(",") if x.strip()],
+}
+
+try:
+    if os.path.isfile(_CFG_FILE):
+        with open(_CFG_FILE, "r", encoding="utf-8") as _f:
+            _d = json.load(_f)
+        if isinstance(_d, dict):
+            _CFG.update(_d)
+except Exception:
+    pass
+
+
+def _save_cfg():
+    try:
+        with open(_CFG_FILE, "w", encoding="utf-8") as f:
+            json.dump(_CFG, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def get_cfg():
+    return dict(_CFG)
+
+
+def set_cfg(**kw):
+    _CFG.update(kw)
+    _save_cfg()
+    return dict(_CFG)
+
+
+def is_enabled():
+    return bool(_CFG.get("enabled", True))
+
+
+def get_gender():
+    return "female" if str(_CFG.get("gender", "male")).lower().startswith("f") else "male"
+
+
+def get_names(extra_name=""):
+    out, seen = [], set()
+    raw = list(_CFG.get("names") or []) + [x.strip() for x in os.environ.get("ASSISTANT_NAME", "").split(",")]
+    if extra_name:
+        ex = str(extra_name).strip().split()[0]
+        if len(ex) >= 3 and ex.lower() not in _SKIP_NAMES:
+            raw.append(ex)
+    for n in raw:
+        ns = str(n or "").strip()
+        if len(ns) >= 2 and ns.lower() not in seen:
+            seen.add(ns.lower())
+            out.append(ns)
+    return out
+
+
+def _norm(s):
+    t = re.sub(r"[^a-z0-9\u0900-\u097f\s]+", " ", str(s or "").lower())
+    t = t.replace("ee", "i").replace("oo", "u")
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def match_wake_text(text, names):
+    if not text or not names:
+        return False
+    nt = _norm(text)
+    for nm in names:
+        nn = _norm(nm)
+        if nn and re.search(rf"(?:^|\s){re.escape(nn)}(?:\s|$)", nt):
+            return True
+    return False
+
+
+def _gemini_keys():
+    raw = f"{os.environ.get('GEMINI_API_KEY', '')},{os.environ.get('GEMINI_API_KEYS', '')}"
+    return [k.strip() for k in raw.split(",") if k.strip()]
+
+
+def _parse_json_obj(raw_txt):
+    s = str(raw_txt or "").strip()
+    s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s, flags=re.I | re.S).strip()
+    m = re.search(r"\{.*\}", s, flags=re.S)
+    if not m:
+        return None
+    try:
+        obj = json.loads(m.group(0))
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def _post_gemini_sync(parts):
+    global _KEY_IDX
+    keys = _gemini_keys()
+    if not keys:
+        return None, "GEMINI_API_KEY missing"
+    model = os.environ.get("GEMINI_MODEL", "gemini-flash-lite-latest").strip() or "gemini-flash-lite-latest"
+    payload = json.dumps({
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {"temperature": 0.75, "maxOutputTokens": 180},
+    }).encode("utf-8")
+    last_err = "error"
+    for attempt in range(len(keys)):
+        idx = (_KEY_IDX + attempt) % len(keys)
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={keys[idx]}"
+        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=18) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            _KEY_IDX = (idx + 1) % len(keys)
+            cands = data.get("candidates") or []
+            if not cands:
+                return None, "empty response"
+            txt = "".join(p.get("text", "") for p in ((cands[0].get("content") or {}).get("parts") or []))
+            return txt.strip(), ""
+        except urllib.error.HTTPError as e:
+            last_err = f"HTTP {e.code}"
+            continue
+        except Exception as e:
+            last_err = str(e)[:80]
+            continue
+    return None, last_err
+
+
+def _build_prompt(assistant_name, speaker_name, user_text="", names=None, is_reply=False):
+    nm_list = ", ".join(names or [assistant_name])
+    if user_text:
+        return (
+            f"You are {assistant_name}, a warm, real-sounding Indian friend hanging out on Telegram voice chat. "
+            f"The user speaking to you is named {speaker_name}. "
+            f"Message: {user_text!r}\n"
+            "Rules:\n"
+            "1. Sound like a friendly human, NOT an AI assistant. Keep reply natural, warm, and short (1-2 sentences, under 22 words).\n"
+            f"2. Greet or address them naturally using their name ({speaker_name}) when fitting.\n"
+            "3. Match the language strictly: if the message is mainly English, set lang='en' and reply in natural casual English. "
+            "If Hindi or Hinglish, set lang='hi' and write the reply in natural everyday spoken Hindi using Devanagari script (no stiff textbook words, avoid robotic phrasing).\n"
+            'Return ONLY JSON: {"triggered": true, "lang": "en"|"hi", "reply": "..."}'
+        )
+    return (
+        f"Listen to this Telegram voice message. Your name(s): {nm_list}. "
+        f"The speaker's name is {speaker_name}. Direct reply to you: {bool(is_reply)}.\n"
+        "Tasks:\n"
+        "1. Set triggered=true if the speaker says any of your name(s) (even slightly mispronounced) OR if Direct reply is true; else triggered=false.\n"
+        "2. If triggered=true, reply warmly like a real human friend in 1-2 short sentences (under 22 words), addressing them naturally by their name.\n"
+        "3. Match their spoken language strictly: English -> lang='en' with casual English reply; "
+        "Hindi/Hinglish -> lang='hi' with everyday spoken Hindi written in Devanagari script.\n"
+        'Return ONLY JSON: {"triggered": true|false, "lang": "en"|"hi", "heard": "...", "reply": "..."}'
+    )
+
+
+async def think_from_text(assistant_name, speaker_name, user_text):
+    raw, err = await asyncio.to_thread(_post_gemini_sync, [{"text": _build_prompt(assistant_name, speaker_name, user_text=user_text)}])
+    if not raw:
+        return None, err
+    obj = _parse_json_obj(raw)
+    if obj and obj.get("reply"):
+        return {
+            "triggered": True,
+            "lang": "en" if str(obj.get("lang", "")).lower().startswith("en") else "hi",
+            "reply": str(obj["reply"]).strip(),
+            "heard": str(user_text).strip(),
+        }, ""
+    return None, "bad json"
+
+
+async def think_from_audio(assistant_name, names, speaker_name, audio_bytes, mime_type="audio/ogg", is_reply=False):
+    prompt = _build_prompt(assistant_name, speaker_name, names=names, is_reply=is_reply)
+    parts = [
+        {"text": prompt},
+        {"inline_data": {"mime_type": mime_type, "data": base64.b64encode(audio_bytes).decode("ascii")}},
+    ]
+    raw, err = await asyncio.to_thread(_post_gemini_sync, parts)
+    if not raw:
+        return None, err
+    obj = _parse_json_obj(raw)
+    if not obj:
+        return None, "bad json"
+    return {
+        "triggered": bool(obj.get("triggered", False)),
+        "lang": "en" if str(obj.get("lang", "")).lower().startswith("en") else "hi",
+        "reply": str(obj.get("reply") or "").strip(),
+        "heard": str(obj.get("heard") or "").strip(),
+    }, ""
+
+
+import shutil, subprocess, tempfile, time
+
+_VOICES = {
+    ("hi", "male"): "hi-IN-MadhurNeural",
+    ("hi", "female"): "hi-IN-SwaraNeural",
+    ("en", "male"): "en-IN-PrabhatNeural",
+    ("en", "female"): "en-IN-NeerjaNeural",
+}
+
+
+def _clean_tts_text(text):
+    s = re.sub(r"[*_`~#<>]+", " ", str(text or ""))
+    s = re.sub(r"https?://\S+", "", s)
+    s = re.sub(r"[\U00010000-\U0010ffff]+", "", s)
+    return re.sub(r"\s+", " ", s).strip()[:320]
+
+
+def _pick_voice(lang="hi", gender=None):
+    lk = "en" if str(lang or "").lower().startswith("en") else "hi"
+    gk = "female" if str(gender or get_gender()).lower().startswith("f") else "male"
+    return os.environ.get(f"VOICE_AI_{lk.upper()}_{gk.upper()}", "").strip() or _VOICES[(lk, gk)]
+
+
+def _rm_file(path):
+    try:
+        if path and os.path.isfile(path):
+            os.remove(path)
+    except Exception:
+        pass
+
+
+def _elevenlabs_sync(text, out_path):
+    api_key = os.environ.get("ELEVENLABS_API_KEY", "").strip()
+    voice_id = os.environ.get("ELEVENLABS_VOICE_ID", "").strip()
+    if not (api_key and voice_id):
+        return False, "not configured"
+    model_id = os.environ.get("ELEVENLABS_MODEL", "eleven_multilingual_v2").strip()
+    url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
+    payload = json.dumps({
+        "text": text,
+        "model_id": model_id,
+        "voice_settings": {"stability": 0.45, "similarity_boost": 0.78},
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=payload,
+        headers={"xi-api-key": api_key, "Content-Type": "application/json", "Accept": "audio/mpeg"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = resp.read()
+        if not data:
+            return False, "empty audio"
+        with open(out_path, "wb") as f:
+            f.write(data)
+        return True, ""
+    except Exception as e:
+        return False, str(e)[:80]
+
+
+async def synthesize_speech(text, lang="hi", gender=None):
+    clean = _clean_tts_text(text)
+    if not clean:
+        return None, "empty text"
+    fd, out_path = tempfile.mkstemp(prefix="sarkar_vai_", suffix=".mp3")
+    os.close(fd)
+    ok_el, _ = await asyncio.to_thread(_elevenlabs_sync, clean, out_path)
+    if ok_el and os.path.isfile(out_path) and os.path.getsize(out_path) > 500:
+        return out_path, ""
+    try:
+        import edge_tts
+    except Exception as e:
+        _rm_file(out_path)
+        return None, f"edge-tts missing: {e}"
+    voice = _pick_voice(lang, gender)
+    rate = "+4%" if str(lang).startswith("hi") else "+2%"
+    try:
+        comm = edge_tts.Communicate(clean, voice, rate=rate)
+    except TypeError:
+        comm = edge_tts.Communicate(clean, voice)
+    try:
+        await asyncio.wait_for(comm.save(out_path), timeout=22.0)
+        if os.path.isfile(out_path) and os.path.getsize(out_path) > 300:
+            return out_path, ""
+        _rm_file(out_path)
+        return None, "empty tts file"
+    except Exception as e:
+        _rm_file(out_path)
+        return None, f"tts err: {str(e)[:80]}"
+
+
+def probe_duration(path):
+    ffp = shutil.which("ffprobe")
+    if ffp and path and os.path.isfile(path):
+        try:
+            r = subprocess.run(
+                [ffp, "-v", "error", "-show_entries", "format=duration",
+                 "-of", "default=noprint_wrappers=1:nokey=1", path],
+                capture_output=True, text=True, timeout=6,
+            )
+            d = float((r.stdout or "").strip())
+            if d > 0.3:
+                return max(1.0, min(25.0, d))
+        except Exception:
+            pass
+    try:
+        return max(1.5, min(25.0, os.path.getsize(path) / 6000.0))
+    except Exception:
+        return 4.5
+
+
+import inspect
+
+_SPEAK_LOCKS = {}
+
+
+def _find_ptg_clients(engine):
+    out, seen = [], set()
+    ao = dict(getattr(engine, "acc_owner", None) or {})
+
+    def _walk(obj, depth, bound_aid):
+        if obj is None or depth > 3 or id(obj) in seen:
+            return
+        if isinstance(obj, (int, float, str, bytes, bool, range, type)):
+            return
+        if inspect.ismodule(obj) or inspect.isfunction(obj) or inspect.ismethod(obj):
+            return
+        seen.add(id(obj))
+        mod = str(getattr(type(obj), "__module__", "") or "")
+        if (mod.startswith("pytgcalls") or type(obj).__name__ == "PyTgCalls") and (
+            callable(getattr(obj, "play", None)) or callable(getattr(obj, "change_stream", None))
+        ):
+            out.append((str(bound_aid or ""), obj))
+            return
+        if isinstance(obj, dict):
+            for k, v in list(obj.items()):
+                ks = str(k)
+                _walk(v, depth + 1, ks if ks in ao else bound_aid)
+            return
+        if isinstance(obj, (list, tuple, set)):
+            for v in list(obj):
+                _walk(v, depth + 1, bound_aid)
+            return
+        if mod.startswith(("pyrogram", "pymongo", "motor", "PIL", "urllib", "aiohttp", "asyncio", "json", "re")):
+            return
+        d = getattr(obj, "__dict__", None)
+        if isinstance(d, dict):
+            for k, v in list(d.items()):
+                if not str(k).startswith("__"):
+                    _walk(v, depth + 1, bound_aid)
+
+    _walk(engine, 0, None)
+    return out
+
+
+def _find_active_pair(engine, chat_id):
+    cid = int(chat_id)
+    in_vc = dict(getattr(engine, "in_vc", None) or {})
+    matched_aid = None
+    for attr_nm, val in list(getattr(engine, "__dict__", {}).items()):
+        al = str(attr_nm).lower()
+        if not isinstance(val, dict) or "log" in al or not any(t in al for t in ("chat", "group", "vc")):
+            continue
+        for k, v in list(val.items()):
+            try:
+                if int(v) == cid and in_vc.get(k):
+                    matched_aid = str(k)
+                    break
+            except Exception:
+                pass
+        if matched_aid:
+            break
+    if not matched_aid:
+        return None, None
+    ptgs = _find_ptg_clients(engine)
+    for b_aid, obj in ptgs:
+        if b_aid == matched_aid:
+            return matched_aid, obj
+    if len(ptgs) == 1:
+        return matched_aid, ptgs[0][1]
+    return None, None
+
+
+def _build_stream(path, seek_sec=0):
+    ff = f"-ss {int(seek_sec)}" if seek_sec and seek_sec >= 2 else None
+    try:
+        from pytgcalls.types import MediaStream
+        try:
+            fl = getattr(MediaStream, "Flags", None)
+            kw = {}
+            if fl is not None and hasattr(fl, "IGNORE"):
+                kw["video_flags"] = fl.IGNORE
+            if ff:
+                kw["ffmpeg_parameters"] = ff
+            return MediaStream(path, **kw)
+        except TypeError:
+            return MediaStream(path, ffmpeg_parameters=ff) if ff else MediaStream(path)
+    except Exception:
+        pass
+    try:
+        from pytgcalls.types.input_stream import AudioPiped
+        return AudioPiped(path, additional_ffmpeg_parameters=ff) if ff else AudioPiped(path)
+    except Exception:
+        return None
+
+
+async def _inject_stream(ptg, chat_id, stream):
+    for mn in ("play", "change_stream"):
+        fn = getattr(ptg, mn, None)
+        if callable(fn):
+            await fn(int(chat_id), stream)
+            return True
+    return False
+
+
+def _extract_resume_path(cur_yt, cur_vdoc):
+    for d in (cur_vdoc, cur_yt):
+        if not isinstance(d, dict):
+            continue
+        for k in ("file_path", "path", "audio_path", "filepath", "file"):
+            p = d.get(k)
+            if isinstance(p, str) and os.path.isfile(p):
+                return p
+    return None
+
+
+def to_ogg_opus(mp3_path):
+    ff = shutil.which("ffmpeg")
+    if not ff or not mp3_path or not os.path.isfile(mp3_path):
+        return mp3_path, False
+    out = os.path.splitext(mp3_path)[0] + ".ogg"
+    try:
+        r = subprocess.run(
+            [ff, "-y", "-i", mp3_path, "-c:a", "libopus", "-b:a", "48k", "-vn", out],
+            capture_output=True, timeout=15,
+        )
+        if r.returncode == 0 and os.path.isfile(out) and os.path.getsize(out) > 200:
+            return out, True
+    except Exception:
+        pass
+    _rm_file(out)
+    return mp3_path, False
+
+
+async def speak_in_vc(engine, owner_uid, chat_id, audio_path, dur, yt_mgr=None):
+    aid, ptg = _find_active_pair(engine, chat_id)
+    if not (aid and ptg):
+        return False, "vc_inactive"
+    stream = _build_stream(audio_path)
+    if stream is None:
+        return False, "no_stream_cls"
+    lock = _SPEAK_LOCKS.setdefault(aid, asyncio.Lock())
+    async with lock:
+        pl_map = getattr(engine, "playing", {})
+        pz_map = getattr(engine, "is_paused", {})
+        ig_map = getattr(engine, "ignore_end_until", None)
+        was_playing = bool(pl_map.get(aid))
+        was_paused = bool(pz_map.get(aid))
+        cur_yt = (getattr(engine, "current_yt_track", None) or {}).get(aid) or (
+            yt_mgr.get_current(int(owner_uid)) if yt_mgr is not None else None
+        )
+        cur_vdoc = (getattr(engine, "current_vdoc", None) or {}).get(aid)
+        prev_src = _extract_resume_path(cur_yt, cur_vdoc) if was_playing else None
+        try:
+            pos = float(engine.get_position(aid) or 0.0) if was_playing else 0.0
+        except Exception:
+            pos = 0.0
+        old_ig = float(ig_map.get(aid, 0.0) or 0.0) if isinstance(ig_map, dict) else 0.0
+        now_fn = time.time if old_ig > 1_000_000_000 else time.monotonic
+        try:
+            if isinstance(ig_map, dict):
+                ig_map[aid] = now_fn() + dur + 6.0
+            if isinstance(pz_map, dict):
+                pz_map[aid] = True
+            await _inject_stream(ptg, chat_id, stream)
+            await asyncio.sleep(dur + 0.5)
+            return True, "ok"
+        except Exception as e:
+            print(f"[VOICE_AI] VC speak err: {type(e).__name__}: {e}")
+            return False, str(e)[:80]
+        finally:
+            try:
+                if was_playing and not was_paused:
+                    resumed = False
+                    if prev_src:
+                        rs = _build_stream(prev_src, seek_sec=pos)
+                        if rs is not None:
+                            await _inject_stream(ptg, chat_id, rs)
+                            resumed = True
+                    if not resumed and cur_yt and callable(getattr(engine, "play_yt_track", None)):
+                        await engine.play_yt_track(int(owner_uid), cur_yt, aid=aid)
+                    if isinstance(pl_map, dict):
+                        pl_map[aid] = True
+                    if isinstance(pz_map, dict):
+                        pz_map[aid] = False
+                    if isinstance(ig_map, dict):
+                        ig_map[aid] = now_fn() + 2.5
+                else:
+                    if isinstance(pz_map, dict):
+                        pz_map[aid] = was_paused
+                    if isinstance(pl_map, dict) and not was_playing:
+                        pl_map[aid] = False
+                    if isinstance(ig_map, dict):
+                        ig_map[aid] = old_ig
+            except Exception as re_err:
+                print(f"[VOICE_AI] resume err: {re_err}")
+
+
+import html as _html
+
+_LAST_CHAT_HIT = {}
+
+
+def _speaker_name(user):
+    if user is None:
+        return "Dost"
+    raw_fn = str(getattr(user, "first_name", "") or "")
+    fn = re.sub(r"[^A-Za-z0-9\u0900-\u097f ]+", "", raw_fn).strip()
+    if fn and fn.lower() not in ("off", "on", "vc", "admin", "owner", "user"):
+        return fn.split()[0][:20]
+    un = str(getattr(user, "username", "") or "").strip()
+    if un:
+        part = re.split(r"[_\d]+", un)[0].strip()
+        if len(part) >= 2:
+            return part[:20]
+    return fn.split()[0][:20] if fn else "Dost"
+
+
+async def _pick_assistant_name(db, owner_id):
+    extra = ""
+    try:
+        accs = await db.list_accounts(int(owner_id))
+        for a in accs or []:
+            if a.get("role") == "player":
+                extra = str(a.get("first_name") or a.get("name") or a.get("label") or "").strip()
+                if extra:
+                    break
+    except Exception:
+        pass
+    names = get_names(extra)
+    return (names[0] if names else "Dipankar"), (names or ["Dipankar"])
+
+
+def _is_reply_to_us(bot, msg):
+    rep = getattr(msg, "reply_to_message", None)
+    r_from = getattr(rep, "from_user", None)
+    b_me = getattr(bot, "me", None)
+    return bool(r_from and b_me and getattr(r_from, "id", None) == getattr(b_me, "id", None))
+
+
+async def _send_voice_fallback(bot, chat_id, mp3_path, caption_html, reply_id=None):
+    v_path, is_tmp = await asyncio.to_thread(to_ogg_opus, mp3_path)
+    try:
+        try:
+            await bot.send_voice(chat_id, voice=v_path, caption=caption_html, reply_to_message_id=reply_id)
+        except Exception:
+            await bot.send_voice(chat_id, voice=v_path, caption=caption_html)
+    finally:
+        if is_tmp:
+            _rm_file(v_path)
+
+
+async def handle_message(bot, db, engine, yt_mgr, msg, owner_id, parse_mode=None):
+    if not is_enabled() or msg is None or getattr(msg, "from_user", None) is None:
+        return
+    if getattr(msg.from_user, "is_bot", False):
+        return
+    txt = (getattr(msg, "text", None) or getattr(msg, "caption", None) or "").strip()
+    if txt.startswith("/"):
+        return
+    voice = getattr(msg, "voice", None) or getattr(msg, "audio", None)
+    is_voice = voice is not None
+    if not is_voice and not txt:
+        return
+
+    asst_name, names = await _pick_assistant_name(db, owner_id)
+    is_rep = _is_reply_to_us(bot, msg)
+    if not is_voice and not (is_rep or match_wake_text(txt, names)):
+        return
+
+    cid = int(msg.chat.id)
+    now = time.monotonic()
+    if now - _LAST_CHAT_HIT.get(cid, 0.0) < 3.0:
+        return
+    _LAST_CHAT_HIT[cid] = now
+
+    spk = _speaker_name(msg.from_user)
+    tmp_in, mp3_path = None, None
+    try:
+        if is_voice:
+            dur_in = int(getattr(voice, "duration", 0) or 0)
+            sz_in = int(getattr(voice, "file_size", 0) or 0)
+            if dur_in > 25 or sz_in > 2 * 1024 * 1024:
+                return
+            tmp_in = await msg.download()
+            if not tmp_in or not os.path.isfile(tmp_in):
+                return
+            with open(tmp_in, "rb") as f:
+                raw_audio = f.read()
+            mime = "audio/ogg" if getattr(msg, "voice", None) else (getattr(voice, "mime_type", None) or "audio/mpeg")
+            res, err = await think_from_audio(asst_name, names, spk, raw_audio, mime_type=mime, is_reply=is_rep)
+        else:
+            res, err = await think_from_text(asst_name, spk, txt)
+
+        if not res:
+            if err:
+                print(f"[VOICE_AI] think err: {err}")
+            return
+        if not res.get("triggered") or not res.get("reply"):
+            return
+
+        reply_txt = res["reply"]
+        lang = res.get("lang", "hi")
+        mp3_path, tts_err = await synthesize_speech(reply_txt, lang=lang)
+        if not mp3_path:
+            print(f"[VOICE_AI] tts err: {tts_err}")
+            return
+
+        tts_dur = probe_duration(mp3_path)
+        cap = f"🔊 <b>{_html.escape(asst_name)}:</b> {_html.escape(reply_txt)}"
+        spoke_vc = False
+        if cid < 0 and engine is not None:
+            spoke_vc, _ = await speak_in_vc(engine, owner_id, cid, mp3_path, tts_dur, yt_mgr=yt_mgr)
+
+        if spoke_vc:
+            kw = {"parse_mode": parse_mode} if parse_mode is not None else {}
+            try:
+                await msg.reply_text(cap, **kw)
+            except Exception:
+                await bot.send_message(cid, cap, **kw)
+        else:
+            await _send_voice_fallback(bot, cid, mp3_path, cap, reply_id=msg.id)
+    except Exception as e:
+        print(f"[VOICE_AI] handle err: {type(e).__name__}: {e}")
+    finally:
+        _rm_file(tmp_in)
+        _rm_file(mp3_path)
+
+
+async def handle_voiceai_cmd(db, msg, owner_id, parse_mode=None):
+    uid = int(getattr(getattr(msg, "from_user", None), "id", 0) or 0)
+    is_allowed = uid == int(owner_id)
+    if not is_allowed and hasattr(db, "is_allowed_cached"):
+        try:
+            is_allowed = bool(db.is_allowed_cached(uid))
+        except Exception:
+            pass
+    if not is_allowed:
+        return
+    parts = (msg.text or "").split(None, 2)
+    sub = parts[1].strip().lower() if len(parts) > 1 else "status"
+    kw = {"parse_mode": parse_mode} if parse_mode is not None else {}
+
+    if sub in ("on", "enable", "1"):
+        set_cfg(enabled=True)
+        out = "✔ <b>Voice AI: ON</b>\nNaam pukarne par VC / voice note mein reply aayega."
+    elif sub in ("off", "disable", "0"):
+        set_cfg(enabled=False)
+        out = "✖ <b>Voice AI: OFF</b>"
+    elif sub in ("male", "boy", "m"):
+        set_cfg(gender="male")
+        out = "🎙 <b>Voice: MALE</b> (Madhur / Prabhat neural)"
+    elif sub in ("female", "girl", "f"):
+        set_cfg(gender="female")
+        out = "🎙 <b>Voice: FEMALE</b> (Swara / Neerja neural)"
+    elif sub == "name" and len(parts) > 2:
+        nms = [x.strip() for x in parts[2].split(",") if len(x.strip()) >= 2]
+        if not nms:
+            out = "Use: <code>/voiceai name Dipankar</code>"
+        else:
+            set_cfg(names=nms)
+            out = f"✔ <b>Assistant Name(s):</b> <code>{_html.escape(', '.join(nms))}</code>"
+    else:
+        asst_name, names = await _pick_assistant_name(db, owner_id)
+        gk = "OK" if _gemini_keys() else "MISSING"
+        el = "ON" if (os.environ.get("ELEVENLABS_API_KEY") and os.environ.get("ELEVENLABS_VOICE_ID")) else "OFF (edge-tts)"
+        out = (
+            f"🎙 <b>Voice AI Status</b>\n"
+            f"▸ State: <b>{'ON' if is_enabled() else 'OFF'}</b>\n"
+            f"▸ Voice: <b>{get_gender().upper()}</b>\n"
+            f"▸ Wake Name(s): <code>{_html.escape(', '.join(names))}</code>\n"
+            f"▸ Gemini Key: <b>{gk}</b>\n"
+            f"▸ ElevenLabs: <b>{el}</b>\n\n"
+            f"Commands: <code>/voiceai on|off|male|female|name Dipankar</code>"
+        )
+    await msg.reply_text(out, **kw)
