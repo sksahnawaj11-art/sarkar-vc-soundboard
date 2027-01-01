@@ -675,3 +675,370 @@ async def handle_voiceai_cmd(db, msg, owner_id, parse_mode=None):
             f"Commands: <code>/voiceai on|off|male|female|name Dipankar</code>"
         )
     await msg.reply_text(out, **kw)
+
+
+# === AUTO LIVE NAME START ===
+import sys as _sys
+import unicodedata as _ud
+
+_LIVE_NAME_CACHE = {}
+_NAME_TTL = 45.0
+_ENGINE_REF = None
+_SC_MAP = str.maketrans(
+    "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ",
+    "abcdefghijklmnopqrstuvwxyz",
+)
+_AUTO_SKIP = {
+    "vc", "alt", "acc", "account", "player", "tracker", "main", "bot",
+    "assistant", "music", "official", "live", "op", "yt", "xd",
+    "owner", "admin", "the", "mr", "ms", "itz", "its",
+}
+
+
+def _clean_unicode(s):
+    t = _ud.normalize("NFKC", str(s or ""))
+    return t.translate(_SC_MAP)
+
+
+def _norm(s):
+    t = re.sub(r"[^a-z0-9\u0900-\u097f\s]+", " ", _clean_unicode(s).lower())
+    t = t.replace("ee", "i").replace("oo", "u")
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _extract_aliases(first_name="", last_name="", username=""):
+    def _words(raw_txt):
+        cleaned = re.sub(r"[^A-Za-z\u0900-\u097f ]+", " ", _clean_unicode(raw_txt))
+        toks = [w.strip() for w in cleaned.split() if len(w.strip()) >= 2]
+        filtered = [w for w in toks if w.lower() not in _AUTO_SKIP]
+        long_w = [w for w in filtered if len(w) >= 3]
+        return long_w or filtered
+
+    fn_words = _words(first_name)
+    ln_words = _words(last_name)
+    chosen = fn_words or ln_words
+    if not chosen and username:
+        u_clean = re.split(r"[_\d]+", str(username).strip())[0]
+        if len(u_clean) >= 2 and u_clean.lower() not in _AUTO_SKIP:
+            chosen = [u_clean]
+    if not chosen:
+        return "", []
+
+    primary = chosen[0].title() if (chosen[0].isascii() and chosen[0].islower()) else chosen[0]
+    aliases, seen = [], set()
+    candidates = [chosen[0]]
+    if len(chosen) >= 2:
+        candidates.append(" ".join(chosen[:2]))
+    for c in candidates:
+        nk = _norm(c)
+        if nk and nk not in seen:
+            seen.add(nk)
+            aliases.append(c)
+    return primary, aliases
+
+
+def _resolve_engine(engine=None):
+    if engine is not None:
+        return engine
+    if _ENGINE_REF is not None:
+        return _ENGINE_REF
+    try:
+        import vc_stay_v3 as _vs3
+        e = (_vs3._R or {}).get("engine")
+        if e is not None:
+            return e
+    except Exception:
+        pass
+    for mn in ("__main__", "main"):
+        mod = _sys.modules.get(mn)
+        if mod is not None and getattr(mod, "engine", None) is not None:
+            return getattr(mod, "engine")
+    return None
+
+
+def _find_active_aid(engine, chat_id):
+    if engine is None or chat_id is None:
+        return None
+    try:
+        cid = int(chat_id)
+    except Exception:
+        return None
+    in_vc = dict(getattr(engine, "in_vc", None) or {})
+    for an, val in list(getattr(engine, "__dict__", {}).items()):
+        al = str(an).lower()
+        if not isinstance(val, dict) or "log" in al or not any(t in al for t in ("chat", "group", "vc")):
+            continue
+        for k, v in list(val.items()):
+            try:
+                if int(v) == cid and in_vc.get(k):
+                    return str(k)
+            except Exception:
+                pass
+    return None
+
+
+def _find_player_clients(engine, bot, db, yt_mgr, owner_id, accs, chat_id=None):
+    if engine is None:
+        return []
+    accs = accs or []
+    tr_aids = {str(a.get("_id")) for a in accs if a.get("role") == "tracker" and a.get("_id") is not None}
+    pl_aids = {str(a.get("_id")) for a in accs if a.get("role") == "player" and a.get("_id") is not None}
+    ao = {str(k): int(v) for k, v in dict(getattr(engine, "acc_owner", None) or {}).items() if v is not None}
+    active_aid = _find_active_aid(engine, chat_id)
+    uid_i = int(owner_id)
+    found, seen_o, seen_c = [], set(), set()
+
+    def _is_ub(o):
+        if o is None or o is bot:
+            return False
+        if not (callable(getattr(o, "get_me", None)) and callable(getattr(o, "invoke", None))):
+            return False
+        if not getattr(o, "is_connected", False) or getattr(o, "bot_token", None):
+            return False
+        me = getattr(o, "me", None)
+        return not (me is not None and getattr(me, "is_bot", False))
+
+    def _walk(o, depth, b_aid):
+        if o is None or depth > 3 or id(o) in seen_o or o in (bot, db, yt_mgr):
+            return
+        if isinstance(o, (int, float, str, bytes, bool, range, type)):
+            return
+        if inspect.ismodule(o) or inspect.isfunction(o) or inspect.ismethod(o):
+            return
+        seen_o.add(id(o))
+        if _is_ub(o):
+            if id(o) not in seen_c:
+                seen_c.add(id(o))
+                aid_s = str(b_aid) if b_aid is not None else ""
+                ow = ao.get(aid_s)
+                if ow is None or ow == uid_i:
+                    if active_aid and aid_s == active_aid:
+                        prio = 0
+                    elif aid_s in pl_aids:
+                        prio = 1
+                    elif aid_s not in tr_aids:
+                        prio = 2
+                    else:
+                        return
+                    found.append((prio, aid_s, o))
+            return
+        if isinstance(o, dict):
+            for k, v in list(o.items()):
+                ks = str(k)
+                nxt = ks if (ks in ao or ks in tr_aids or ks in pl_aids) else b_aid
+                _walk(v, depth + 1, nxt)
+            return
+        if isinstance(o, (list, tuple, set)):
+            for v in list(o):
+                _walk(v, depth + 1, b_aid)
+            return
+        mod = str(getattr(type(o), "__module__", "") or "")
+        if mod.startswith(("pyrogram", "pymongo", "motor", "PIL", "urllib", "aiohttp", "asyncio", "json", "re")):
+            return
+        d = getattr(o, "__dict__", None)
+        if isinstance(d, dict):
+            for k, v in list(d.items()):
+                if not str(k).startswith("__"):
+                    _walk(v, depth + 1, b_aid)
+
+    _walk(engine, 0, None)
+    found.sort(key=lambda x: x[0])
+    return found
+
+
+async def _fetch_live_name(aid_s, cli, force=False):
+    key = aid_s or f"cli_{id(cli)}"
+    now = time.monotonic()
+    cached = _LIVE_NAME_CACHE.get(key)
+    if (not force) and cached and (now - cached[0]) < _NAME_TTL:
+        return cached[1], cached[2], cached[3]
+
+    me = None
+    try:
+        me = await asyncio.wait_for(cli.get_me(), timeout=6.0)
+        cli.me = me
+    except Exception:
+        me = getattr(cli, "me", None)
+
+    if me is None:
+        return "", [], ""
+    fn = str(getattr(me, "first_name", "") or "").strip()
+    ln = str(getattr(me, "last_name", "") or "").strip()
+    un = str(getattr(me, "username", "") or "").strip()
+    raw_full = f"{fn} {ln}".strip() or un
+    primary, aliases = _extract_aliases(fn, ln, un)
+    _LIVE_NAME_CACHE[key] = (now, primary, aliases, raw_full)
+    return primary, aliases, raw_full
+
+
+async def _pick_live_assistant(db, owner_id, engine=None, bot=None, yt_mgr=None, chat_id=None, force=False):
+    eng = _resolve_engine(engine)
+    try:
+        accs = await db.list_accounts(int(owner_id)) if db is not None else []
+    except Exception:
+        accs = []
+
+    clients = _find_player_clients(eng, bot, db, yt_mgr, owner_id, accs, chat_id=chat_id)
+    for _, aid_s, cli in clients:
+        primary, aliases, raw_full = await _fetch_live_name(aid_s, cli, force=force)
+        if primary and aliases:
+            return primary, aliases, raw_full, f"live:{aid_s or 'player'}"
+
+    # Offline fallback: sirf DB player record se
+    for a in accs or []:
+        if a.get("role") == "player":
+            raw_db = str(a.get("first_name") or a.get("name") or a.get("label") or "").strip()
+            if raw_db:
+                primary, aliases = _extract_aliases(raw_db)
+                if primary and aliases:
+                    return primary, aliases, raw_db, "db"
+    return "", [], "", "none"
+
+
+async def handle_message(bot, db, engine, yt_mgr, msg, owner_id, parse_mode=None):
+    global _ENGINE_REF
+    if engine is not None:
+        _ENGINE_REF = engine
+    if not is_enabled() or msg is None or getattr(msg, "from_user", None) is None:
+        return
+    if getattr(msg.from_user, "is_bot", False):
+        return
+    txt = (getattr(msg, "text", None) or getattr(msg, "caption", None) or "").strip()
+    if txt.startswith("/"):
+        return
+    voice = getattr(msg, "voice", None) or getattr(msg, "audio", None)
+    is_voice = voice is not None
+    if not is_voice and not txt:
+        return
+
+    cid = int(msg.chat.id)
+    is_rep = _is_reply_to_us(bot, msg)
+    asst_name, names, _, _ = await _pick_live_assistant(
+        db, owner_id, engine=engine, bot=bot, yt_mgr=yt_mgr, chat_id=cid
+    )
+    if not names and not is_rep:
+        return
+    if not is_voice and not (is_rep or match_wake_text(txt, names)):
+        return
+
+    asst_name = asst_name or "Assistant"
+    now = time.monotonic()
+    if now - _LAST_CHAT_HIT.get(cid, 0.0) < 3.0:
+        return
+    _LAST_CHAT_HIT[cid] = now
+
+    spk = _speaker_name(msg.from_user)
+    tmp_in, mp3_path = None, None
+    try:
+        if is_voice:
+            dur_in = int(getattr(voice, "duration", 0) or 0)
+            sz_in = int(getattr(voice, "file_size", 0) or 0)
+            if dur_in > 25 or sz_in > 2 * 1024 * 1024:
+                return
+            tmp_in = await msg.download()
+            if not tmp_in or not os.path.isfile(tmp_in):
+                return
+            with open(tmp_in, "rb") as f:
+                raw_audio = f.read()
+            mime = "audio/ogg" if getattr(msg, "voice", None) else (getattr(voice, "mime_type", None) or "audio/mpeg")
+            res, err = await think_from_audio(asst_name, names or [asst_name], spk, raw_audio, mime_type=mime, is_reply=is_rep)
+        else:
+            res, err = await think_from_text(asst_name, spk, txt)
+
+        if not res:
+            if err:
+                print(f"[VOICE_AI] think err: {err}")
+            return
+        if not res.get("triggered") or not res.get("reply"):
+            return
+
+        reply_txt = res["reply"]
+        lang = res.get("lang", "hi")
+        mp3_path, tts_err = await synthesize_speech(reply_txt, lang=lang)
+        if not mp3_path:
+            print(f"[VOICE_AI] tts err: {tts_err}")
+            return
+
+        tts_dur = probe_duration(mp3_path)
+        cap = f"🔊 <b>{_html.escape(asst_name)}:</b> {_html.escape(reply_txt)}"
+        spoke_vc = False
+        if cid < 0 and engine is not None:
+            spoke_vc, _ = await speak_in_vc(engine, owner_id, cid, mp3_path, tts_dur, yt_mgr=yt_mgr)
+
+        if spoke_vc:
+            kw = {"parse_mode": parse_mode} if parse_mode is not None else {}
+            try:
+                await msg.reply_text(cap, **kw)
+            except Exception:
+                await bot.send_message(cid, cap, **kw)
+        else:
+            await _send_voice_fallback(bot, cid, mp3_path, cap, reply_id=msg.id)
+    except Exception as e:
+        print(f"[VOICE_AI] handle err: {type(e).__name__}: {e}")
+    finally:
+        _rm_file(tmp_in)
+        _rm_file(mp3_path)
+
+
+async def handle_voiceai_cmd(db, msg, owner_id, parse_mode=None):
+    uid = int(getattr(getattr(msg, "from_user", None), "id", 0) or 0)
+    is_allowed = uid == int(owner_id)
+    if not is_allowed and hasattr(db, "is_allowed_cached"):
+        try:
+            is_allowed = bool(db.is_allowed_cached(uid))
+        except Exception:
+            pass
+    if not is_allowed:
+        return
+
+    parts = (msg.text or "").split(None, 2)
+    sub = parts[1].strip().lower() if len(parts) > 1 else "status"
+    kw = {"parse_mode": parse_mode} if parse_mode is not None else {}
+    cid = int(msg.chat.id) if getattr(msg, "chat", None) else None
+
+    if sub in ("on", "enable", "1"):
+        set_cfg(enabled=True)
+        out = "✔ <b>Voice AI: ON</b>\nAssistant account ke live naam par reply aayega."
+    elif sub in ("off", "disable", "0"):
+        set_cfg(enabled=False)
+        out = "✖ <b>Voice AI: OFF</b>"
+    elif sub in ("male", "boy", "m"):
+        set_cfg(gender="male")
+        out = "🎙 <b>Voice: MALE</b> (Madhur / Prabhat neural)"
+    elif sub in ("female", "girl", "f"):
+        set_cfg(gender="female")
+        out = "🎙 <b>Voice: FEMALE</b> (Swara / Neerja neural)"
+    elif sub in ("refresh", "reload", "sync"):
+        _LIVE_NAME_CACHE.clear()
+        an, names, raw_full, src = await _pick_live_assistant(db, owner_id, chat_id=cid, force=True)
+        if an:
+            out = (
+                f"🔄 <b>Live Name Synced</b>\n"
+                f"▸ Account: <code>{_html.escape(raw_full)}</code>\n"
+                f"▸ Wake Match: <code>{_html.escape(', '.join(names))}</code>\n"
+                f"▸ Source: <code>{_html.escape(src)}</code>"
+            )
+        else:
+            out = "⚠ <b>Assistant account abhi online nahi mila.</b>"
+    elif sub == "name":
+        out = (
+            "ℹ <b>Ab naam code/command mein set nahi karna padta.</b>\n"
+            "Telegram par assistant account ka naam badlo, bot lagbhag 45 sec mein "
+            "auto-capture kar lega (ya turant ke liye <code>/voiceai refresh</code> bhejo)."
+        )
+    else:
+        an, names, raw_full, src = await _pick_live_assistant(db, owner_id, chat_id=cid)
+        gk = "OK" if _gemini_keys() else "MISSING"
+        el = "ON" if (os.environ.get("ELEVENLABS_API_KEY") and os.environ.get("ELEVENLABS_VOICE_ID")) else "OFF (edge-tts)"
+        out = (
+            f"🎙 <b>Voice AI Status</b>\n"
+            f"▸ State: <b>{'ON' if is_enabled() else 'OFF'}</b>\n"
+            f"▸ Voice: <b>{get_gender().upper()}</b>\n"
+            f"▸ Live Account: <code>{_html.escape(raw_full or 'Offline')}</code>\n"
+            f"▸ Wake Match: <code>{_html.escape(', '.join(names) or 'Waiting')}</code> ({_html.escape(src)})\n"
+            f"▸ Gemini Key: <b>{gk}</b>\n"
+            f"▸ ElevenLabs: <b>{el}</b>\n\n"
+            f"Commands: <code>/voiceai on|off|male|female|refresh</code>"
+        )
+    await msg.reply_text(out, **kw)
+# === AUTO LIVE NAME END ===

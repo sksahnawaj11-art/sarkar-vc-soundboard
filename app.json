@@ -51,6 +51,35 @@
     "LOG_CHANNEL": {
       "description": "Private log channel ID (-100...) jisme clips save hongi (bot ko admin banayein)",
       "required": false
+    },
+    "GEMINI_API_KEY": {
+      "description": "Google Gemini API Key (Google AI Studio se). Multiple keys ho to comma lagakar daalo.",
+      "required": true
+    },
+    "VOICE_AI_DEFAULT": {
+      "description": "Voice AI startup par chalu rakhna hai ya band (on ya off).",
+      "value": "on",
+      "required": false
+    },
+    "VOICE_AI_GENDER": {
+      "description": "Assistant ki neural voice (male ya female).",
+      "value": "male",
+      "required": false
+    },
+    "GEMINI_MODEL": {
+      "description": "Gemini model name (default blank/same rehne do).",
+      "value": "gemini-flash-lite-latest",
+      "required": false
+    },
+    "ELEVENLABS_API_KEY": {
+      "description": "Optional: ElevenLabs API Key (khali chhod sakte ho, default edge-tts chalega).",
+      "value": "",
+      "required": false
+    },
+    "ELEVENLABS_VOICE_ID": {
+      "description": "Optional: ElevenLabs Voice ID (sirf ELEVENLABS_API_KEY ke saath).",
+      "value": "",
+      "required": false
     }
   }
 }
