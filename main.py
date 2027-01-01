@@ -2636,6 +2636,42 @@ async def _cmd_vailive(_c, _m):
     await _m.reply_text(_vcl.status_text(), parse_mode=ParseMode.HTML)
 # === SARKAR LIVE VC HOOK END ===
 
+# === SARKAR VAI UI HOOK START ===
+from pyrogram import filters as _vui_filters
+import vai_ui as _vui
+
+@bot.on_callback_query(_vui_filters.regex(r"^vai:(toggle|back)$"), group=-1)
+async def _cb_vai_ui(_c, _cb):
+    uid = int(getattr(getattr(_cb, "from_user", None), "id", 0) or 0)
+    if uid != int(OWNER_ID) and not (hasattr(db, "is_allowed_cached") and db.is_allowed_cached(uid)):
+        try:
+            await _cb.answer("Allowed nahi hai.", show_alert=True)
+        except Exception:
+            pass
+        _cb.stop_propagation()
+    data = str(getattr(_cb, "data", "") or "")
+    if data == "vai:back":
+        try:
+            await _cb.answer("Main menu ke liye /start bhejo.", show_alert=False)
+        except Exception:
+            pass
+        _cb.stop_propagation()
+    nxt = await _vui.toggle_vai(db, OWNER_ID)
+    try:
+        rm = getattr(getattr(_cb, "message", None), "reply_markup", None)
+        if rm is not None:
+            await _cb.message.edit_reply_markup(_vui.inject_vai_toggle(rm))
+    except Exception as _e:
+        if "not modified" not in str(_e).lower():
+            print(f"[VAI_UI] toggle edit err: {_e}")
+    try:
+        msg = "🎙 Voice AI ON — ab naam lene par reply dega!" if nxt else "🔇 Voice AI OFF — ab sab ignore hoga!"
+        await _cb.answer(msg, show_alert=False)
+    except Exception:
+        pass
+    _cb.stop_propagation()
+# === SARKAR VAI UI HOOK END ===
+
 async def main():
     validate_config()
     ensure_silence_file()
@@ -2659,6 +2695,11 @@ async def main():
     _install_vc_target_guard()
     watcher = asyncio.create_task(engine.auto_follow_loop())
     _vcl.start_bg(engine, bot, db, yt_mgr, OWNER_ID, parse_mode=ParseMode.HTML)
+    try:
+        await _vui.sync_from_db(db, OWNER_ID)
+    except Exception:
+        pass
+    _vui.install_hooks(bot, kb, db, OWNER_ID)
     end_watcher = asyncio.create_task(_track_end_watcher())
 
     stop_event = asyncio.Event()

@@ -58,7 +58,7 @@
     },
     "VOICE_AI_DEFAULT": {
       "description": "Voice AI startup par chalu rakhna hai ya band (on ya off).",
-      "value": "on",
+      "value": "off",
       "required": false
     },
     "VOICE_AI_GENDER": {

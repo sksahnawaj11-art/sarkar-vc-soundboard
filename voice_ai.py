@@ -5,7 +5,7 @@ _KEY_IDX = 0
 _SKIP_NAMES = {"vc", "alt", "acc", "account", "player", "tracker", "main", "bot", "assistant"}
 
 _CFG = {
-    "enabled": os.environ.get("VOICE_AI_DEFAULT", "on").strip().lower() not in ("0", "off", "false", "no"),
+    "enabled": os.environ.get("VOICE_AI_DEFAULT", "off").strip().lower() not in ("0", "off", "false", "no"),
     "gender": os.environ.get("VOICE_AI_GENDER", "male").strip().lower(),
     "names": [x.strip() for x in os.environ.get("ASSISTANT_NAME", "").split(",") if x.strip()],
 }
@@ -39,7 +39,7 @@ def set_cfg(**kw):
 
 
 def is_enabled():
-    return bool(_CFG.get("enabled", True))
+    return bool(_CFG.get("enabled", False))
 
 
 def get_gender():
