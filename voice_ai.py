@@ -1042,3 +1042,136 @@ async def handle_voiceai_cmd(db, msg, owner_id, parse_mode=None):
         )
     await msg.reply_text(out, **kw)
 # === AUTO LIVE NAME END ===
+
+
+# === AUTO MIC TOGGLE START ===
+async def _find_pyro_for_ptg(engine, aid, ptg):
+    for an in ("_app", "app", "client", "_client", "mtproto_client"):
+        c = getattr(ptg, an, None)
+        if c is not None and callable(getattr(c, "invoke", None)) and callable(getattr(c, "resolve_peer", None)):
+            return c
+    d = getattr(ptg, "__dict__", None)
+    if isinstance(d, dict):
+        for v in d.values():
+            if callable(getattr(v, "invoke", None)) and callable(getattr(v, "resolve_peer", None)):
+                if not getattr(v, "bot_token", None):
+                    return v
+    if engine is not None:
+        for val in getattr(engine, "__dict__", {}).values():
+            if isinstance(val, dict) and aid in val:
+                c = val[aid]
+                if callable(getattr(c, "invoke", None)) and callable(getattr(c, "resolve_peer", None)):
+                    if not getattr(c, "bot_token", None):
+                        return c
+    return None
+
+
+async def _set_vc_mic(engine, aid, ptg, chat_id, muted: bool):
+    cid = int(chat_id)
+    # 1) PyTgCalls mute / unmute (jo method installed version mein ho)
+    cands = ("mute", "mute_stream") if muted else ("unmute", "unmute_stream")
+    for mn in cands:
+        fn = getattr(ptg, mn, None)
+        if callable(fn):
+            try:
+                await fn(cid)
+                break
+            except Exception as e:
+                print(f"[VOICE_AI] ptg.{mn} err: {type(e).__name__}: {e}")
+
+    # 2) Pyrogram raw EditGroupCallParticipant taaki VC mic icon sync rahe
+    cli = await _find_pyro_for_ptg(engine, aid, ptg)
+    if cli is None:
+        return
+    try:
+        from pyrogram import raw as _raw
+        peer = await cli.resolve_peer(cid)
+        if isinstance(peer, _raw.types.InputPeerChannel):
+            ch = _raw.types.InputChannel(channel_id=peer.channel_id, access_hash=peer.access_hash)
+            full = await cli.invoke(_raw.functions.channels.GetFullChannel(channel=ch))
+        elif isinstance(peer, _raw.types.InputChannel):
+            full = await cli.invoke(_raw.functions.channels.GetFullChannel(channel=peer))
+        elif isinstance(peer, _raw.types.InputPeerChat):
+            full = await cli.invoke(_raw.functions.messages.GetFullChat(chat_id=peer.chat_id))
+        else:
+            return
+        call = getattr(getattr(full, "full_chat", None), "call", None)
+        if call is None:
+            return
+        await cli.invoke(
+            _raw.functions.phone.EditGroupCallParticipant(
+                call=call,
+                participant=_raw.types.InputPeerSelf(),
+                muted=bool(muted),
+            )
+        )
+        print(f"[VOICE_AI] mic {'MUTED' if muted else 'UNMUTED'} cid={cid}")
+    except Exception as e:
+        print(f"[VOICE_AI] raw mic err: {type(e).__name__}: {e}")
+
+
+async def speak_in_vc(engine, owner_uid, chat_id, audio_path, dur, yt_mgr=None):
+    aid, ptg = _find_active_pair(engine, chat_id)
+    if not (aid and ptg):
+        return False, "vc_inactive"
+    stream = _build_stream(audio_path)
+    if stream is None:
+        return False, "no_stream_cls"
+    lock = _SPEAK_LOCKS.setdefault(aid, asyncio.Lock())
+    async with lock:
+        pl_map = getattr(engine, "playing", {})
+        pz_map = getattr(engine, "is_paused", {})
+        ig_map = getattr(engine, "ignore_end_until", None)
+        was_playing = bool(pl_map.get(aid))
+        was_paused = bool(pz_map.get(aid))
+        cur_yt = (getattr(engine, "current_yt_track", None) or {}).get(aid) or (
+            yt_mgr.get_current(int(owner_uid)) if yt_mgr is not None else None
+        )
+        cur_vdoc = (getattr(engine, "current_vdoc", None) or {}).get(aid)
+        prev_src = _extract_resume_path(cur_yt, cur_vdoc) if was_playing else None
+        try:
+            pos = float(engine.get_position(aid) or 0.0) if was_playing else 0.0
+        except Exception:
+            pos = 0.0
+        old_ig = float(ig_map.get(aid, 0.0) or 0.0) if isinstance(ig_map, dict) else 0.0
+        now_fn = time.time if old_ig > 1_000_000_000 else time.monotonic
+        try:
+            if isinstance(ig_map, dict):
+                ig_map[aid] = now_fn() + dur + 6.0
+            if isinstance(pz_map, dict):
+                pz_map[aid] = True
+            await _set_vc_mic(engine, aid, ptg, chat_id, muted=False)
+            await _inject_stream(ptg, chat_id, stream)
+            await asyncio.sleep(dur + 0.5)
+            return True, "ok"
+        except Exception as e:
+            print(f"[VOICE_AI] VC speak err: {type(e).__name__}: {e}")
+            return False, str(e)[:80]
+        finally:
+            try:
+                if was_playing and not was_paused:
+                    resumed = False
+                    if prev_src:
+                        rs = _build_stream(prev_src, seek_sec=pos)
+                        if rs is not None:
+                            await _inject_stream(ptg, chat_id, rs)
+                            resumed = True
+                    if not resumed and cur_yt and callable(getattr(engine, "play_yt_track", None)):
+                        await engine.play_yt_track(int(owner_uid), cur_yt, aid=aid)
+                    if isinstance(pl_map, dict):
+                        pl_map[aid] = True
+                    if isinstance(pz_map, dict):
+                        pz_map[aid] = False
+                    if isinstance(ig_map, dict):
+                        ig_map[aid] = now_fn() + 2.5
+                else:
+                    await _set_vc_mic(engine, aid, ptg, chat_id, muted=True)
+                    if isinstance(pz_map, dict):
+                        pz_map[aid] = was_paused
+                    if isinstance(pl_map, dict) and not was_playing:
+                        pl_map[aid] = False
+                    if isinstance(ig_map, dict):
+                        ig_map[aid] = old_ig
+            except Exception as re_err:
+                print(f"[VOICE_AI] resume/mute err: {re_err}")
+# === AUTO MIC TOGGLE END ===

@@ -2624,6 +2624,18 @@ async def _on_voiceai_msg(_c, _m):
         print(f"[VOICE_AI] listener err: {_e}")
 # === SARKAR VOICE AI HOOK END ===
 
+# === SARKAR LIVE VC HOOK START ===
+from pyrogram import filters as _vcl_filters
+import vc_live_listen as _vcl
+
+@bot.on_message(_vcl_filters.command("vailive"))
+async def _cmd_vailive(_c, _m):
+    uid = int(getattr(getattr(_m, "from_user", None), "id", 0) or 0)
+    if uid != int(OWNER_ID) and not (hasattr(db, "is_allowed_cached") and db.is_allowed_cached(uid)):
+        return
+    await _m.reply_text(_vcl.status_text(), parse_mode=ParseMode.HTML)
+# === SARKAR LIVE VC HOOK END ===
+
 async def main():
     validate_config()
     ensure_silence_file()
@@ -2646,6 +2658,7 @@ async def main():
     _install_stay_vc_guard()
     _install_vc_target_guard()
     watcher = asyncio.create_task(engine.auto_follow_loop())
+    _vcl.start_bg(engine, bot, db, yt_mgr, OWNER_ID, parse_mode=ParseMode.HTML)
     end_watcher = asyncio.create_task(_track_end_watcher())
 
     stop_event = asyncio.Event()
